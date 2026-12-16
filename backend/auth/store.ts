@@ -1,13 +1,30 @@
 import {
   GetItemCommand,
   TransactWriteItemsCommand,
+  QueryCommand,
   type GetItemCommandOutput,
+  type QueryCommandOutput,
 } from "@aws-sdk/client-dynamodb";
 import { EncryptCommand } from "@aws-sdk/client-kms";
-import type { StravaAuthorization } from "./strava-account";
+import { z } from "zod";
 import type { Provider } from "../providers/policy";
 
-type ProviderAuthorization = StravaAuthorization & { provider?: Provider };
+interface ProviderConnection {
+  provider: Provider;
+  athleteId: string;
+  name: string;
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  scopes: string[];
+}
+
+interface UserAccount {
+  userId: string;
+  email: string;
+  passwordHash?: string;
+  name: string;
+}
 
 type Dependencies = {
   encrypt: (
@@ -15,6 +32,7 @@ type Dependencies = {
   ) => Promise<{ CiphertextBlob?: Uint8Array }>;
   transact: (command: TransactWriteItemsCommand) => Promise<unknown>;
   get: (command: GetItemCommand) => Promise<Pick<GetItemCommandOutput, "Item">>;
+  query: (command: QueryCommand) => Promise<Pick<QueryCommandOutput, "Items">>;
 };
 
 export function createAuthStore(
@@ -23,71 +41,215 @@ export function createAuthStore(
   kmsKeyArn: string,
 ) {
   return {
-    async connect(account: ProviderAuthorization): Promise<void> {
-      const provider = account.provider ?? "strava";
-      const encrypted = await dependencies.encrypt(
-        new EncryptCommand({
-          KeyId: kmsKeyArn,
-          EncryptionContext: { userId: account.userId, provider },
-          Plaintext: Buffer.from(
-            JSON.stringify({
-              accessToken: account.accessToken,
-              refreshToken: account.refreshToken,
-            }),
-          ),
+    async resolveOrCreateUser(account: {
+      provider: string;
+      providerAccountId: string;
+      email: string;
+      name: string;
+    }): Promise<string> {
+      const indexKey = `ACCOUNT#${account.provider}#${account.providerAccountId}`;
+      
+      let response = await dependencies.query(
+        new QueryCommand({
+          TableName: tableName,
+          IndexName: "GSI1",
+          KeyConditionExpression: "GSI1PK = :pk",
+          ExpressionAttributeValues: { ":pk": { S: indexKey } },
+          ConsistentRead: false,
+          Limit: 1,
         }),
       );
-      if (!encrypted.CiphertextBlob?.length)
-        throw new Error("Credential encryption unavailable");
+      
+      if (response.Items?.length) {
+        const userId = response.Items[0]?.GSI1SK?.S;
+        if (userId?.startsWith("USER#")) {
+          return userId.replace("USER#", "");
+        }
+      }
+
+      const userId = await this.generateUserId();
       const now = new Date().toISOString();
+      
       await dependencies.transact(
         new TransactWriteItemsCommand({
           TransactItems: [
             {
-              Update: {
+              Put: {
                 TableName: tableName,
-                Key: {
-                  PK: { S: `USER#${account.userId}` },
-                  SK: { S: "PROFILE" },
+                Item: {
+                  PK: { S: `USER#${userId}` },
+                  SK: { S: "METADATA" },
+                  GSI1PK: { S: indexKey },
+                  GSI1SK: { S: `USER#${userId}` },
+                  entityType: { S: "USER_ACCOUNT" },
+                  email: { S: account.email },
+                  name: { S: account.name },
+                  provider: { S: account.provider },
+                  createdAt: { S: now },
+                  updatedAt: { S: now },
                 },
-                UpdateExpression: `SET entityType = :type, #name = ${provider === "garmin" ? "if_not_exists(#name, :name)" : ":name"}, createdAt = if_not_exists(createdAt, :now), updatedAt = :now`,
-                ExpressionAttributeNames: { "#name": "name" },
-                ExpressionAttributeValues: {
-                  ":type": { S: "USER_PROFILE" },
-                  ":name": { S: account.name },
-                  ":now": { S: now },
-                },
+                ConditionExpression: "attribute_not_exists(PK)",
               },
             },
             {
               Put: {
                 TableName: tableName,
                 Item: {
-                  PK: { S: `USER#${account.userId}` },
+                  PK: { S: `USER#${userId}` },
+                  SK: { S: "PROFILE" },
+                  entityType: { S: "USER_PROFILE" },
+                  name: { S: account.name },
+                  createdAt: { S: now },
+                  updatedAt: { S: now },
+                },
+                ConditionExpression: "attribute_not_exists(PK)",
+              },
+            },
+          ],
+        }),
+      );
+      
+      return userId;
+    },
+
+    async findUserByEmail(email: string): Promise<UserAccount | null> {
+      const emailIndex = `EMAIL#${email.toLowerCase()}`;
+      
+      const response = await dependencies.query(
+        new QueryCommand({
+          TableName: tableName,
+          IndexName: "GSI1",
+          KeyConditionExpression: "GSI1PK = :pk",
+          ExpressionAttributeValues: { ":pk": { S: emailIndex } },
+          ConsistentRead: false,
+          Limit: 1,
+        }),
+      );
+      
+      if (!response.Items?.length) return null;
+      
+      const item = response.Items[0];
+      if (!item) return null;
+      
+      const userId = item.PK?.S?.replace("USER#", "");
+      
+      if (!userId) return null;
+      
+      const userResponse = await dependencies.get(
+        new GetItemCommand({
+          TableName: tableName,
+          Key: {
+            PK: { S: `USER#${userId}` },
+            SK: { S: "METADATA" },
+          },
+        }),
+      );
+      
+      const metadata = userResponse.Item;
+      if (!metadata) return null;
+      
+      return {
+        userId,
+        email: metadata.email?.S || email,
+        passwordHash: metadata.passwordHash?.S,
+        name: metadata.name?.S || "Zawodnik",
+      };
+    },
+
+    async createCredentialsUser(email: string, passwordHash: string, name: string): Promise<string> {
+      const userId = await this.generateUserId();
+      const now = new Date().toISOString();
+      const emailIndex = `EMAIL#${email.toLowerCase()}`;
+      
+      await dependencies.transact(
+        new TransactWriteItemsCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: tableName,
+                Item: {
+                  PK: { S: `USER#${userId}` },
+                  SK: { S: "METADATA" },
+                  GSI1PK: { S: emailIndex },
+                  GSI1SK: { S: `USER#${userId}` },
+                  entityType: { S: "USER_ACCOUNT" },
+                  email: { S: email },
+                  name: { S: name },
+                  passwordHash: { S: passwordHash },
+                  provider: { S: "credentials" },
+                  createdAt: { S: now },
+                  updatedAt: { S: now },
+                },
+                ConditionExpression: "attribute_not_exists(PK)",
+              },
+            },
+            {
+              Put: {
+                TableName: tableName,
+                Item: {
+                  PK: { S: `USER#${userId}` },
+                  SK: { S: "PROFILE" },
+                  entityType: { S: "USER_PROFILE" },
+                  name: { S: name },
+                  createdAt: { S: now },
+                  updatedAt: { S: now },
+                },
+                ConditionExpression: "attribute_not_exists(PK)",
+              },
+            },
+          ],
+        }),
+      );
+      
+      return userId;
+    },
+
+    async saveConnection(userId: string, connection: ProviderConnection): Promise<void> {
+      const provider = connection.provider;
+      const encrypted = await dependencies.encrypt(
+        new EncryptCommand({
+          KeyId: kmsKeyArn,
+          EncryptionContext: { userId, provider },
+          Plaintext: Buffer.from(
+            JSON.stringify({
+              accessToken: connection.accessToken,
+              refreshToken: connection.refreshToken,
+            }),
+          ),
+        }),
+      );
+      
+      if (!encrypted.CiphertextBlob?.length)
+        throw new Error("Credential encryption unavailable");
+      
+      const now = new Date().toISOString();
+      const accountIndex = `ACCOUNT#${provider}#${connection.athleteId}`;
+      
+      await dependencies.transact(
+        new TransactWriteItemsCommand({
+          TransactItems: [
+            {
+              Put: {
+                TableName: tableName,
+                Item: {
+                  PK: { S: `USER#${userId}` },
                   SK: { S: `CONNECTION#${provider.toUpperCase()}` },
-                  GSI1PK: {
-                    S: `${provider.toUpperCase()}#${account.athleteId}`,
-                  },
-                  GSI1SK: { S: `USER#${account.userId}` },
+                  GSI1PK: { S: accountIndex },
+                  GSI1SK: { S: `USER#${userId}` },
                   entityType: { S: "PROVIDER_CONNECTION" },
                   provider: { S: provider },
-                  athleteId: { S: account.athleteId },
-                  name: { S: account.name },
+                  athleteId: { S: connection.athleteId },
+                  name: { S: connection.name },
                   status: { S: "ACTIVE" },
-                  ...(account.scopes.length
-                    ? { scopes: { SS: account.scopes } }
+                  ...(connection.scopes.length
+                    ? { scopes: { SS: connection.scopes } }
                     : {}),
-                  expiresAt: { N: String(account.expiresAt) },
+                  expiresAt: { N: String(connection.expiresAt) },
                   authorizedAt: { S: now },
                   encryptedTokens: {
                     S: Buffer.from(encrypted.CiphertextBlob).toString("base64"),
                   },
                   encryptionVersion: { N: "1" },
-                },
-                ConditionExpression:
-                  "attribute_not_exists(athleteId) OR athleteId = :athlete",
-                ExpressionAttributeValues: {
-                  ":athlete": { S: account.athleteId },
                 },
               },
             },
@@ -123,6 +285,40 @@ export function createAuthStore(
       };
     },
 
+    async deleteConnection(userId: string, provider: Provider): Promise<void> {
+      const response = await dependencies.get(
+        new GetItemCommand({
+          TableName: tableName,
+          Key: {
+            PK: { S: `USER#${userId}` },
+            SK: { S: `CONNECTION#${provider.toUpperCase()}` },
+          },
+          ProjectionExpression: "athleteId",
+        }),
+      );
+      
+      const athleteId = response.Item?.athleteId?.S;
+      if (!athleteId) return;
+      
+      const accountIndex = `ACCOUNT#${provider}#${athleteId}`;
+      
+      await dependencies.transact(
+        new TransactWriteItemsCommand({
+          TransactItems: [
+            {
+              Delete: {
+                TableName: tableName,
+                Key: {
+                  PK: { S: `USER#${userId}` },
+                  SK: { S: `CONNECTION#${provider.toUpperCase()}` },
+                },
+              },
+            },
+          ],
+        }),
+      );
+    },
+
     async profileName(userId: string) {
       const response = await dependencies.get(
         new GetItemCommand({
@@ -134,6 +330,10 @@ export function createAuthStore(
         }),
       );
       return response.Item?.name?.S ?? "Zawodnik";
+    },
+
+    async generateUserId(): Promise<string> {
+      return `user_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     },
   };
 }

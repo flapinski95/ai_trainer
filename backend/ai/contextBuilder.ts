@@ -8,7 +8,13 @@ import { createEnvelopeEncryption } from "../garmin/encryption";
 import { authSettings } from "../../lib/server-config";
 import { defaultAIDataPreferences, type AIDataPreferences } from "../../lib/ai-data-preferences";
 import { activityDiscipline } from "../workouts/activities";
-import { athleteMemoryBlock, createAthleteMemoryStore, deriveAthleteMetrics, type AthleteMemory } from "./athlete-memory";
+import {
+  athleteMemoryBlock,
+  createAthleteMemoryStore,
+  deriveAthleteMetrics,
+  type AthleteMemory,
+  type AthleteMemoryStructured,
+} from "./athlete-memory";
 import { athletePhysiologySchema, buildAthleteZones, classifyZone, type AthleteZones } from "../../lib/athlete-zones";
 import { zoneDistributionSchema } from "../workouts/telemetry";
 import { loadActivityTelemetry } from "./activity-details";
@@ -466,7 +472,7 @@ export async function buildUserContextDetails(
     }));
     return days.filter((day): day is RecoveryDay => day !== null);
   };
-  const [profile, history, recovery, storedMemory] = await Promise.all([
+  const [profile, history, recovery, storedMemory, structuredMemory] = await Promise.all([
     query(new QueryCommand({ TableName: settings.DYNAMODB_TABLE_NAME,
       KeyConditionExpression: "PK = :user AND SK = :key",
       ExpressionAttributeValues: { ":user": { S: partition }, ":key": { S: "METADATA" } }, Limit: 1, ConsistentRead: true }))
@@ -474,6 +480,10 @@ export async function buildUserContextDetails(
     readActivities().catch(() => null),
     readRecovery(),
     memoryStore.get(userId).catch((): AthleteMemory => ({})),
+    memoryStore.getStructured(userId).catch((error: unknown): AthleteMemoryStructured => {
+      console.warn("athlete_memory_structured_read_failed", { type: error instanceof Error ? error.name : "UnknownError" });
+      return {};
+    }),
   ]);
   onRecovery?.();
   const strava = (history ?? []).filter((activity) => activity.source === "strava");
@@ -519,7 +529,7 @@ export async function buildUserContextDetails(
     power: zones.power,
     interval_rule: "above < value <= up_to; missing up_to means unbounded",
   }) : { shared: false });
-  let xml = zonesXml + profileXml + yearlySummary + athleteMemoryBlock(athleteMemory);
+  let xml = zonesXml + profileXml + yearlySummary + athleteMemoryBlock(athleteMemory, structuredMemory);
   const activityValues: Metrics[] = recentActivities.map((activity) => Object.fromEntries(
     Object.entries(activity).filter(([key]) => ["source", "type", "date", "duration", "distance", "elevation_gain",
       "name", "moving_time", "elapsed_time", "stopped_time_s", "distance_m", "avg_speed_kmh", "athlete_count", "companions_count",

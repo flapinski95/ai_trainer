@@ -4,6 +4,7 @@ import {
   Link2,
   SlidersHorizontal,
   ShieldCheck,
+  X,
 } from "lucide-react";
 import { auth } from "@/auth";
 import { authStore } from "@/lib/auth-store";
@@ -12,7 +13,7 @@ import { authSettings } from "@/lib/server-config";
 import { activityProvider } from "@/backend/providers/policy";
 import type { AIProvider } from "@/backend/ai/credentials";
 import { historyStore } from "@/lib/history-store";
-import { connectGarmin, connectStrava, logout } from "../actions";
+import { connectGarmin, connectStrava, disconnectGarmin, disconnectStrava, logout } from "../actions";
 import { AIKeySettings } from "../ai-key-settings";
 import { HistorySync, type HistoryStatus } from "../history-sync";
 import { ModelPreferences } from "../model-preferences";
@@ -40,18 +41,28 @@ const errors = new Map([
   ["configuration", "Logowanie jest chwilowo niedostepne."],
   ["ai-key", "Nie udalo sie zaktualizowac klucza AI. Sprobuj ponownie."],
   ["authentication", "Nie udalo sie zalogowac. Sprobuj ponownie."],
+  ["integration-failed", "Błąd integracji. Spróbuj ponownie."],
+  ["disconnect-failed", "Nie udało się odłączyć integracji. Spróbuj ponownie."],
+]);
+
+const successes = new Map([
+  ["strava-connected", "Strava została pomyślnie podłączona."],
+  ["garmin-connected", "Garmin został pomyślnie podłączony."],
+  ["strava-disconnected", "Strava została odłączona."],
+  ["garmin-disconnected", "Garmin został odłączony."],
 ]);
 
 export default async function SettingsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string; key?: string }>;
+  searchParams: Promise<{ error?: string; key?: string; integration?: string }>;
 }) {
   const settings = authSettings();
   const session = settings ? await auth() : null;
   const query = await searchParams;
   const error = typeof query.error === "string" ? query.error : undefined;
   const keyNotice = typeof query.key === "string" ? query.key : undefined;
+  const integrationNotice = typeof query.integration === "string" ? query.integration : undefined;
   let connection: ConnectionSummary = null;
   let garminConnection: ConnectionSummary = null;
   let connectionError = false;
@@ -96,7 +107,7 @@ export default async function SettingsPage({
     .filter((key) => key.configured)
     .map((key) => key.provider) as AIProvider[];
   const configuredKeyCount = providers.length;
-  let profile: Awaited<ReturnType<typeof readAthleteMemory>> = {};
+  let profile: Awaited<ReturnType<typeof readAthleteMemory>> | undefined;
   let profileError = false;
   let physiology: AthletePhysiology = {};
   let physiologyError = false;
@@ -115,7 +126,8 @@ export default async function SettingsPage({
         </header>
 
         {error && <p className="notice" role="alert">{errors.get(error) ?? errors.get("authentication")}</p>}
-        {keyNotice && !error && (
+        {integrationNotice && !error && <p className="notice notice-success" role="status">{successes.get(integrationNotice) ?? "Integracja zmieniona."}</p>}
+        {keyNotice && !error && !integrationNotice && (
           <p className="notice notice-success" role="status">
             {keyNotice === "saved" ? "Klucz AI zostal zapisany." : "Klucz AI zostal usuniety."}
           </p>
@@ -146,13 +158,26 @@ export default async function SettingsPage({
                       </span>
                     </div>
                   </div>
-                  <form action={connectGarmin} className={styles.inlineAction}>
-                    <SubmitButton
-                      provider="garmin"
-                      disabled={!settings?.garmin}
-                      label={garminConnected ? "Ponow autoryzacje Garmin" : session ? "Polacz Garmin" : "Zaloguj przez Garmin"}
-                    />
-                  </form>
+                  <div className={styles.inlineActions}>
+                    <form action={connectGarmin} style={{ display: "inline" }}>
+                      <SubmitButton
+                        provider="garmin"
+                        disabled={!settings?.garmin}
+                        label={garminConnected ? "Ponow autoryzacje Garmin" : session ? "Polacz Garmin" : "Zaloguj przez Garmin"}
+                      />
+                    </form>
+                    {garminConnected && session?.user.id && (
+                      <form action={disconnectGarmin} style={{ display: "inline" }}>
+                        <button
+                          type="submit"
+                          className={styles.disconnectButton}
+                          title="Odłącz Garmin"
+                        >
+                          <X size={18} />
+                        </button>
+                      </form>
+                    )}
+                  </div>
                 </div>
                 {garminConnection && (
                   <dl className="connection-details">
@@ -176,12 +201,25 @@ export default async function SettingsPage({
                       </span>
                     </div>
                   </div>
-                  <form action={connectStrava} className={styles.inlineAction}>
-                    <SubmitButton
-                      disabled={!settings?.strava}
-                      label={stravaConnected ? "Ponow autoryzacje" : session ? "Polacz Strave" : "Zaloguj przez Strave"}
-                    />
-                  </form>
+                  <div className={styles.inlineActions}>
+                    <form action={connectStrava} style={{ display: "inline" }}>
+                      <SubmitButton
+                        disabled={!settings?.strava}
+                        label={stravaConnected ? "Ponow autoryzacje" : session ? "Polacz Strave" : "Zaloguj przez Strave"}
+                      />
+                    </form>
+                    {stravaConnected && session?.user.id && (
+                      <form action={disconnectStrava} style={{ display: "inline" }}>
+                        <button
+                          type="submit"
+                          className={styles.disconnectButton}
+                          title="Odłącz Strava"
+                        >
+                          <X size={18} />
+                        </button>
+                      </form>
+                    )}
+                  </div>
                 </div>
                 {connection && (
                   <dl className="connection-details">
@@ -245,15 +283,44 @@ export default async function SettingsPage({
           >
             <PushSettings enabled={Boolean(session?.user.id)} />
             <section className="profile-health-panel">
-              <h2>Profil zdrowotny</h2>
-              {profileError ? <p role="alert">Nie mozna odczytac profilu.</p> : (
-                <>
-                  {profile.primaryGoal && <p>Cel: {profile.primaryGoal}</p>}
-                  {Boolean(profile.injuries?.length) && <><h3>Urazy i aktualizacje</h3><ul>{profile.injuries?.map((injury) => <li key={injury}>{injury}</li>)}</ul></>}
-                  {Boolean(profile.equipment?.length) && <><h3>Zmiany sprzetu</h3><ul>{profile.equipment?.map((equipment) => <li key={equipment}>{equipment}</li>)}</ul></>}
-                  {!profile.primaryGoal && !profile.injuries?.length && !profile.equipment?.length && <p>Brak zapisanych informacji o celu treningowym i urazach.</p>}
-                </>
-              )}
+              <h2>Profil zawodnika i pamięć trenera</h2>
+              {!session?.user.id ? <p>Zaloguj się, aby zobaczyć zapisane informacje.</p>
+                : profileError ? <p role="alert">Nie można odczytać profilu zawodnika.</p>
+                  : profile ? (
+                    <>
+                      {profile.primaryGoal && <p>Cel: {profile.primaryGoal}</p>}
+                      {profile.injuries?.length ? <><h3>Urazy i zdrowie</h3><ul>{profile.injuries.map((injury) => <li key={injury}>{injury}</li>)}</ul></> : null}
+                      {profile.equipment?.length ? <><h3>Sprzęt</h3><ul>{profile.equipment.map((equipment) => <li key={equipment}>{equipment}</li>)}</ul></> : null}
+                      {profile.structuredMemory.injuriesAndHealth?.length ? (
+                        <><h3>Urazy i zdrowie</h3><ul>{profile.structuredMemory.injuriesAndHealth.map((injury) => (
+                          <li key={`${injury.description}-${injury.reportedAt}`}>{injury.description} — {injury.status}, zgłoszono {injury.reportedAt.slice(0, 10)}</li>
+                        ))}</ul></>
+                      ) : null}
+                      {profile.structuredMemory.goalsAndEvents?.length ? (
+                        <><h3>Cele i wydarzenia</h3><ul>{profile.structuredMemory.goalsAndEvents.map((goal) => (
+                          <li key={`${goal.description}-${goal.targetDate ?? ""}`}>{goal.description}{goal.targetDate ? ` — ${goal.targetDate}` : ""}</li>
+                        ))}</ul></>
+                      ) : null}
+                      {profile.structuredMemory.equipmentAndSetup?.length ? (
+                        <><h3>Sprzęt i konfiguracja</h3><ul>{profile.structuredMemory.equipmentAndSetup.map((item) => (
+                          <li key={`${item.type}-${item.description}`}>{item.type}: {item.description}</li>
+                        ))}</ul></>
+                      ) : null}
+                      {profile.structuredMemory.trainingConstraints?.length ? (
+                        <><h3>Ograniczenia treningowe</h3><ul>{profile.structuredMemory.trainingConstraints.map((item) => (
+                          <li key={item.description}>{item.description}</li>
+                        ))}</ul></>
+                      ) : null}
+                      {profile.structuredMemory.physiologicalAnchors?.length ? (
+                        <><h3>Zakotwiczenia fizjologiczne</h3><ul>{profile.structuredMemory.physiologicalAnchors.map((item) => (
+                          <li key={`${item.metric}-${item.value ?? ""}`}>{item.metric}{item.value !== undefined ? `: ${item.value}${item.unit ? ` ${item.unit}` : ""}` : ""}</li>
+                        ))}</ul></>
+                      ) : null}
+                      {!profile.primaryGoal && !profile.injuries?.length && !profile.equipment?.length
+                        && Object.values(profile.structuredMemory).every((entries) => !entries?.length)
+                        ? <p>Brak zapisanych informacji o profilu zawodnika.</p> : null}
+                    </>
+                  ) : null}
             </section>
           </SettingsAccordion>
 

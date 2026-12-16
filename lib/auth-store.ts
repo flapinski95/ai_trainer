@@ -21,6 +21,7 @@ export function authStore() {
       encrypt: (command) => kms.send(command),
       transact: (command) => dynamodb.send(command),
       get: (command) => dynamodb.send(command),
+      query: (command) => dynamodb.send(command),
     },
     settings.DYNAMODB_TABLE_NAME,
     settings.DYNAMODB_KMS_KEY_ARN,

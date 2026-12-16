@@ -478,6 +478,12 @@
   margin: 0;
 }
 
+.inlineActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .inlineAction :global(.strava-button),
 .inlineAction :global(.garmin-button) {
   display: inline-flex;
@@ -520,6 +526,31 @@
 .inlineAction :global(svg) {
   width: 14px;
   height: 14px;
+}
+
+.disconnectButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, #991B1B 40%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, #991B1B 5%, transparent);
+  color: #991B1B;
+  cursor: pointer;
+  transition: all 160ms ease;
+}
+
+.disconnectButton:hover:not(:disabled) {
+  background: color-mix(in srgb, #991B1B 15%, transparent);
+  border-color: color-mix(in srgb, #991B1B 60%, transparent);
+}
+
+.disconnectButton:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .historySync {
@@ -922,6 +953,12 @@
 
   .integrationIdentity {
     gap: 8px;
+  }
+
+  .disconnectButton {
+    min-height: 30px;
+    width: 30px;
+    font-size: 10px;
   }
 
   .inlineAction :global(.strava-button),

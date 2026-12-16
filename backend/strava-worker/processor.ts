@@ -7,8 +7,13 @@ const optionalTelemetry = z.number().finite().nonnegative().nullish().transform(
 const optionalRank = z.number().int().nonnegative().nullish().transform((value) => value ?? undefined).optional();
 const optionalGrade = z.number().finite().nullish().transform((value) => value ?? undefined).optional();
 const nullableString = z.string().max(512).nullish().transform((value) => value ?? undefined).optional();
-const nullableId = z.number().finite().nonnegative().nullish().transform((value) => value ?? undefined).optional();
+const nullableId = z.union([
+  z.string().regex(/^\d+$/),
+  z.bigint().nonnegative(),
+  z.number().finite().nonnegative().refine(Number.isInteger).transform((value) => BigInt(value)),
+]).nullish().transform((value) => value?.toString()).optional();
 const segmentEffortSchema = z.object({
+  id: nullableId,
   name: nullableString,
   segment: z.object({
     id: nullableId,

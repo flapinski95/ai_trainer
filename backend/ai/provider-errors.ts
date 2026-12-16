@@ -55,9 +55,7 @@ export function isUnavailableProviderError(error: unknown) {
 }
 
 function googleRetryDelay(attemptIndex: number, signal?: AbortSignal) {
-  const baseMs = attemptIndex === 0 ? 900 : attemptIndex === 1 ? 2200 : 5000;
-  const jitterMs = attemptIndex === 0 ? Math.floor(Math.random() * 400) : attemptIndex === 1 ? Math.floor(Math.random() * 600) : Math.floor(Math.random() * 1000);
-  return sleep(baseMs + jitterMs, undefined, { signal });
+  return sleep(attemptIndex === 0 ? 500 : 1500, undefined, { signal });
 }
 
 export function createGoogleContinuationRecovery() {
@@ -65,19 +63,20 @@ export function createGoogleContinuationRecovery() {
   const retry = async (error: unknown, modelId: string, signal?: AbortSignal) => {
     signal?.throwIfAborted();
     if (retryCount >= 2 || !isUnavailableProviderError(error)) return;
-    console.warn("chat_google_continuation_retry", { modelId, code: "provider_unavailable", attemptIndex: retryCount });
-    await googleRetryDelay(retryCount, signal);
+    const attemptIndex = retryCount++;
+    console.warn("chat_google_continuation_retry", { modelId, code: "provider_unavailable", attemptIndex });
+    await googleRetryDelay(attemptIndex, signal);
     signal?.throwIfAborted();
-    retryCount += 1;
     return { retry: true } as const;
   };
   const middleware: LanguageModelMiddleware = {
     async wrapStream({ doStream, params, model }) {
-      try {
-        return await doStream();
-      } catch (error) {
-        if (!await retry(error, model.modelId, params.abortSignal)) throw error;
-        return doStream();
+      for (;;) {
+        try {
+          return await doStream();
+        } catch (error) {
+          if (!await retry(error, model.modelId, params.abortSignal)) throw error;
+        }
       }
     },
   };

@@ -195,9 +195,12 @@ three calls per chat request). Environments without the installed runtime (such 
 Vercel deployment) do not expose the tool.
 
 The first run compiles the WASI runtime once and caches it in `.coach-python/`;
-later runs start in about 0.5 s. Chat requests have a 90 s budget, and the selected
-Google model keeps 25 s in reserve for the fallback. Each Google step is capped at
-30 s, including provider startup and local tool execution. `chat_model_step_started`
+later runs start in about 0.5 s. The chat route has a 90 s platform limit and an
+85 s internal deadline. Deep attempts get up to 60 s total and 45 s per step;
+standard attempts get up to 20 s total. Google attempts before the final fallback
+keep 25 s in reserve. Google retries temporary 503s at the current step and carries
+completed tool results into a new attempt if necessary. The coach asks Python to
+calculate all required metrics in one script after gathering the data. `chat_model_step_started`
 and `chat_model_step_finished` show model progress. The sandbox logs its own elapsed
 time and, on a script failure, a fixed exception category without logging the script,
 traceback or athlete data.
@@ -609,8 +612,11 @@ resumable processor; the authenticated settings action uses this entry point.
 Strava returns newest activities first; the processor advances `page` until a page
 contains fewer than 200 rows. The API does not provide oldest-first ordering.
 Repeated automatic requests within 15 minutes are suppressed;
-manual requests have a one-minute cooldown. One active job is reused rather than
-duplicated. Expanded `activity:read_all` consent starts a full pass when the previous
+manual requests have a one-minute cooldown except when explicitly requeuing a waiting
+job from Settings. An explicit retry clears the error and makes the job eligible for
+the next worker run, without bypassing Strava rate limits. Compatible full imports
+resume from their checkpoint. Queued or running jobs are not duplicated.
+Expanded `activity:read_all` consent starts a full pass when the previous
 job is no longer active. Private activities still require that scope; the default
 login requests only `activity:read`.
 

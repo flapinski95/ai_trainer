@@ -19,6 +19,10 @@ const base = z.object({
     .string()
     .regex(/^arn:aws:kms:[a-z0-9-]+:\d{12}:key\/.+$/),
 });
+const google = z.object({
+  GOOGLE_CLIENT_ID: z.string().min(1),
+  GOOGLE_CLIENT_SECRET: z.string().min(1),
+});
 const strava = z.object({
   AUTH_STRAVA_ID: z.string().regex(/^[1-9]\d*$/),
   AUTH_STRAVA_SECRET: z.string().min(1),
@@ -31,10 +35,12 @@ const garmin = z.object({
 export function parseAuthSettings(environment: Record<string, unknown>) {
   const parsed = base.safeParse(environment);
   if (!parsed.success) return null;
+  const googleSettings = google.safeParse(environment);
   const stravaSettings = strava.safeParse(environment);
   const garminSettings = garmin.safeParse(environment);
   return {
     ...parsed.data,
+    google: googleSettings.success ? googleSettings.data : null,
     strava: stravaSettings.success ? stravaSettings.data : null,
     garmin: garminSettings.success ? garminSettings.data : null,
   };

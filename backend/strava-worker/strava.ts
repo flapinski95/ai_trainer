@@ -15,7 +15,7 @@ export function createStravaClient(
   rate?: RateGate,
   signal?: AbortSignal,
 ) {
-  async function read(path: string, accessToken: string) {
+  async function read(path: string, accessToken: string, preserveIds = false): Promise<unknown> {
     await rate?.before("read");
     const response = await request(`https://www.strava.com/api/v3/${path}`, {
       headers: { authorization: `Bearer ${accessToken}` },
@@ -24,12 +24,20 @@ export function createStravaClient(
     });
     await rate?.after(response.headers, response.status, "read");
     if (!response.ok) throw new StravaRequestError(response.status);
-    return response.json() as Promise<unknown>;
+    if (!preserveIds) return response.json();
+    return JSON.parse(await response.text(), (key, value: unknown, context?: { source: string }) =>
+      key === "id" &&
+      typeof value === "number" &&
+      !Number.isSafeInteger(value) &&
+      context && /^\d+$/.test(context.source)
+        ? context.source
+        : value,
+    );
   }
 
   return {
     fetchActivity: async (id: number, token: string) => {
-      const activity = await read(`activities/${id}?include_all_efforts=true`, token);
+      const activity = await read(`activities/${id}?include_all_efforts=true`, token, true);
       if (!activity || typeof activity !== "object") return activity;
       const hasHeartRate = "has_heartrate" in activity && activity.has_heartrate === true;
       const hasPower = "device_watts" in activity && activity.device_watts === true;

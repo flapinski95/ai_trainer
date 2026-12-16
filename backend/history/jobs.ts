@@ -84,13 +84,20 @@ export function createJobStore(
   }
   return {
     load,
-    async request(userId: string, readAll: boolean, manual = false, fullBackfill = false) {
+    async request(
+      userId: string,
+      readAll: boolean,
+      manual = false,
+      fullBackfill = false,
+      options?: { retryWaiting?: boolean },
+    ) {
       userIdSchema.parse(userId);
       const previous = await load(userId);
       const now = Math.floor(clock() / 1000);
-      if (previous && ["QUEUED", "RUNNING", "WAITING"].includes(previous.state))
+      const retryWaiting = manual && options?.retryWaiting === true && previous?.state === "WAITING";
+      if (previous && ["QUEUED", "RUNNING", "WAITING"].includes(previous.state) && !retryWaiting)
         return false;
-      if (previous && now - previous.requestedAt < (manual ? 60 : 900))
+      if (previous && !retryWaiting && now - previous.requestedAt < (manual ? 60 : 900))
         return false;
       const window = syncWindow(
         clock(),
@@ -98,7 +105,8 @@ export function createJobStore(
         readAll && !previous?.successReadAll,
       );
       const resume =
-        previous?.state === "FAILED" && (!readAll || previous.readAll) &&
+        previous && (retryWaiting || previous.state === "FAILED") &&
+        (!readAll || previous.readAll) &&
         (!fullBackfill || previous.fullBackfill === true);
       const job = jobSchema.parse({
         ...previous,
@@ -129,12 +137,15 @@ export function createJobStore(
             TableName: table,
             Item: item(job),
             ConditionExpression: previous
-              ? "jobId = :previous"
+              ? "jobId = :previous AND #state = :state AND dueAt = :previousDueAt AND attribute_not_exists(leaseId)"
               : "attribute_not_exists(PK)",
             ...(previous
               ? {
+                  ExpressionAttributeNames: { "#state": "state" },
                   ExpressionAttributeValues: marshall({
                     ":previous": previous.jobId,
+                    ":state": previous.state,
+                    ":previousDueAt": previous.dueAt,
                   }),
                 }
               : {}),

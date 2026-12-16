@@ -61,10 +61,30 @@
 .feedback { padding: 4px var(--gutter); color: var(--muted); border-bottom: 1px solid var(--line); font-size: 12px; }
 .feedback[data-error="true"] { color: var(--notice-ink); background: var(--notice-background); }
 .userText { white-space: pre-wrap; line-height: 1.65; }
-.thinking { display: flex; align-items: flex-start; gap: 8px; margin: 4px 0 12px; padding: 4px 0 4px 8px; border-left: 1px solid var(--accent); color: var(--accent-ink); font-size: 12px; line-height: 1.5; }
-.thinking svg { flex-shrink: 0; margin-top: 2px; }
-.analyzed { color: var(--muted); border-color: var(--line); }
-.interrupted { color: var(--danger); }
+.thinking { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; padding: 4px 0 4px 8px; border-left: 1px solid var(--accent); color: var(--accent-ink); font-size: 12px; line-height: 1.5; }
+.thinkingStatus { display: flex; align-items: flex-start; gap: 8px; }
+.thinkingStatus svg { flex-shrink: 0; margin-top: 2px; }
+.reasoningLog { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: 20px; border-left: 1px solid var(--accent); }
+.reasoningStep { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; }
+.stepIcon { display: grid; place-items: center; flex-shrink: 0; width: 16px; height: 16px; margin-top: 1px; }
+.stepIcon svg { width: 12px; height: 12px; }
+.stepContent { flex: 1; min-width: 0; }
+.toolStep, .reasoningText { display: flex; flex-direction: column; gap: 2px; }
+.stepLabel { color: var(--accent-ink); font-weight: 500; }
+.stepIndicator { margin-left: 6px; color: var(--muted); font-size: 11px; }
+.reasoningText p { margin: 0; color: var(--muted); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reasoningStep.ongoing { color: var(--accent-ink); }
+.reasoningStep.complete { color: var(--muted); }
+.reasoningStep.failed { color: var(--danger); }
+.liveReasoning { display: flex; align-items: flex-start; gap: 6px; padding: 4px 0 4px 20px; color: var(--accent-ink); font-size: 11px; }
+.reasoningIcon { margin-top: 2px; animation: spin 1s linear infinite; }
+.reasoningBlock { display: block; margin-top: 4px; padding-left: 20px; }
+.reasoningBlock summary { cursor: pointer; color: var(--accent-ink); font-weight: 500; font-size: 12px; padding: 4px 0; user-select: none; display: flex; align-items: center; gap: 6px; }
+.reasoningBlock summary:hover { opacity: 0.8; }
+.reasoningBlock summary svg { flex-shrink: 0; }
+.reasoningContent { margin-top: 6px; padding: 4px 0 4px 12px; border-left: 1px solid var(--accent); color: var(--muted); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.reasoningContent p { margin: 0; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .markdown { color: var(--ink); font-size: 15px; line-height: 1.7; font-variant-numeric: tabular-nums; }
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }

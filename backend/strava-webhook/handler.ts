@@ -3,11 +3,33 @@ import type {
   APIGatewayProxyEventV2,
   APIGatewayProxyStructuredResultV2,
 } from "aws-lambda";
+import {
+  DynamoDBClient,
+  QueryCommand,
+  type GetItemCommand,
+} from "@aws-sdk/client-dynamodb";
 import { stravaEventSchema, type StravaEvent } from "./events";
 import { saveEvent } from "./store";
+import { resolveUserIdFromAccount } from "../auth/resolver";
+
+const dynamodb = new DynamoDBClient({
+  maxAttempts: 1,
+  requestHandler: { connectionTimeout: 400, requestTimeout: 1200 },
+});
 
 export function createHandler(
-  persist: (event: StravaEvent, tableName: string) => Promise<void> = saveEvent,
+  persist: (event: StravaEvent, userId: string, tableName: string) => Promise<void> = async (event, userId, tableName) => {
+    await saveEvent(event, userId, tableName);
+  },
+  resolveUserId: (
+    deps: {
+      get: (command: GetItemCommand) => Promise<any>;
+      query: (command: QueryCommand) => Promise<any>;
+    },
+    tableName: string,
+    provider: string,
+    providerAccountId: string,
+  ) => Promise<string | null> = resolveUserIdFromAccount,
 ) {
   return async (
     event: APIGatewayProxyEventV2,
@@ -66,10 +88,29 @@ export function createHandler(
       }
 
       try {
-        await persist(parsed.data, tableName);
+        const userId = await resolveUserId(
+          {
+            get: (command) => dynamodb.send(command),
+            query: (command) => dynamodb.send(command),
+          },
+          tableName,
+          "strava",
+          String(parsed.data.owner_id),
+        );
+
+        if (!userId) {
+          console.warn("strava_webhook_user_not_found", {
+            athleteId: parsed.data.owner_id,
+          });
+          return respond(202, { status: "queued" });
+        }
+
+        await persist(parsed.data, userId, tableName);
         return respond(200, { status: "received" });
-      } catch {
-        console.error("strava_webhook_persistence_failed");
+      } catch (err) {
+        console.error("strava_webhook_persistence_failed", {
+          type: err instanceof Error ? err.name : "UnknownError",
+        });
         return respond(503, { error: "Event persistence unavailable" });
       }
     }

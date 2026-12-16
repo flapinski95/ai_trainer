@@ -7,6 +7,7 @@ import {
   type Connection,
 } from "./processor";
 import type { StravaEvent } from "../strava-webhook/events";
+import { createStravaClient } from "./strava";
 
 const event: StravaEvent = {
   object_type: "activity",
@@ -93,6 +94,27 @@ test("worker persists a validated activity before completing an event", async ()
     "save-activity",
     "PROCESSED",
   ]);
+});
+
+test("worker persists exact 64-bit segment effort IDs from Strava JSON", async () => {
+  const id = "3294817263549182736";
+  const client = createStravaClient(
+    async () => ({ clientId: "1", clientSecret: "secret" }),
+    async () => new Response(
+      `{"id":123,"athlete":{"id":456},"name":"Evening ride","sport_type":"Ride","start_date":"2026-10-25T15:00:00Z","distance":24000,"moving_time":3600,"elapsed_time":3800,"segment_efforts":[{"id":${id},"name":"Hill","elapsed_time":108,"segment":{"id":229781,"name":"Hill"}},{"id":3294817263549182737}]}`,
+    ),
+  );
+  const worker = setup({
+    fetchActivity: client.fetchActivity,
+    saveActivity: async (_event, _connection, saved) => {
+      assert.deepEqual(saved.segment_efforts?.map((effort) => effort.id), [id, "3294817263549182737"]);
+      assert.equal(saved.segment_efforts?.[0]?.segment?.id, "229781");
+      assert.equal(saved.id, 123);
+      assert.equal(saved.athlete.id, 456);
+    },
+  });
+  await worker.process(event);
+  assert.equal(worker.calls.at(-1), "PROCESSED");
 });
 
 test("completed duplicate events do not repeat API calls", async () => {

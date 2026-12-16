@@ -78,6 +78,44 @@ test("one active job is reused and concurrent queue creation is conditional", as
   assert.equal(await race.request("strava-456", false), false);
 });
 
+test("explicit retries requeue waiting backfills immediately from their checkpoint", async () => {
+  const waiting = {
+    ...previous(),
+    state: "WAITING",
+    errorCode: "TEMPORARY",
+    fullBackfill: true,
+    requestedAt: now / 1000 - 1,
+    dueAt: now / 1000 + 120,
+    failures: 3,
+    page: 2,
+    offset: 4,
+    processed: 204,
+    changed: 200,
+  };
+  const writes: PutItemCommand[] = [];
+  const store = createJobStore(
+    {
+      get: async () => ({ Item: marshall(waiting) }),
+      query: async () => ({}),
+      put: async (command) => { writes.push(command); },
+      update: async () => {},
+    },
+    "table",
+    () => now,
+  );
+  assert.equal(await store.request("strava-456", false, true, true), false);
+  assert.equal(await store.request("strava-456", false, true, true, { retryWaiting: true }), true);
+  assert.equal(writes.length, 1);
+  const item = unmarshall(writes[0]!.input.Item!);
+  assert.equal(item.state, "QUEUED");
+  assert.equal(item.failures, 0);
+  assert.equal(item.errorCode, undefined);
+  assert.equal(item.dueAt, now / 1000);
+  assert.equal(item.GSI1SK, `SYNC#${String(now / 1000).padStart(12, "0")}#strava-456`);
+  assert.notEqual(item.jobId, waiting.jobId);
+  assert.deepEqual([item.page, item.offset, item.processed, item.changed], [2, 4, 204, 200]);
+});
+
 test("expired leases can resume but an unexpired lease cannot be claimed", async () => {
   let updates = 0;
   const store = createJobStore(

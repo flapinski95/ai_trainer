@@ -4,7 +4,16 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { ConditionalCheckFailedException, type UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
-import { athleteMemoryBlock, athleteMemorySchema, createAthleteMemoryStore, deriveAthleteMetrics } from "./athlete-memory";
+import {
+  athleteMemoryBlock,
+  athleteMemoryExtractionSchema,
+  athleteMemorySchema,
+  athleteMemoryStructuredSchema,
+  createAthleteMemoryStore,
+  deriveAthleteMetrics,
+  mergeAthleteMemoryState,
+  shouldExtractMemory,
+} from "./athlete-memory";
 
 test("memory context is escaped, bounded in bytes and preserves preferences and maxima", () => {
   const memory = {
@@ -111,6 +120,10 @@ test("context injects memory, respects Strava precedence and never erases metric
       const values = command.input.ExpressionAttributeValues;
       assert.equal(values[":user"].S, "USER#athlete");
       if (values[":key"]?.S === "ATHLETE_MEMORY") return { Items: [marshall(memory)] };
+      if (values[":key"]?.S === "ATHLETE_MEMORY_STRUCTURED") return { Items: [marshall({
+        injuriesAndHealth: [{ description: "Knee pain", reportedAt: "2026-10-01T10:00:00Z", status: "active" }],
+        goalsAndEvents: [{ description: "Half marathon", targetDate: "2027-04-15", priority: "primary" }],
+      })] };
       if (values[":key"]?.S === "METADATA") return { Items: [marshall({ primaryGoal: "Baza" })] };
       assert.equal(values[":activity"].S, "ACTIVITY#");
       if (mode === "failure") throw new Error("offline");
@@ -128,6 +141,9 @@ test("context injects memory, respects Strava precedence and never erases metric
     assert.ok(result.xml.includes('"max_hr_90d":188'));
     assert.ok(result.xml.includes('"peak_np_90d":300'));
     assert.ok(result.xml.includes("Confirmed training focus"));
+    assert.ok(result.xml.includes('"injuriesAndHealth":[{"description":"Knee pain"'));
+    assert.ok(result.xml.includes('"goalsAndEvents":[{"description":"Half marathon"'));
+    assert.equal(result.xml.includes("<athlete_memory_structured>"), false);
     assert.equal(result.xml.includes('"peak_np_90d":999'), false);
     assert.equal(result.workouts, 1);
     assert.ok(new TextEncoder().encode(result.xml).length <= 4500);
@@ -155,4 +171,198 @@ test("context injects memory, respects Strava precedence and never erases metric
     stdio: "pipe",
     timeout: 15000,
   });
+});
+
+test("structured memory accepts and validates injury status transitions", () => {
+  const memory = athleteMemoryStructuredSchema.parse({
+    injuriesAndHealth: [
+      {
+        description: "Right knee pain",
+        reportedAt: "2026-01-15T10:00:00Z",
+        status: "active" as const,
+      },
+    ],
+  });
+  assert.deepEqual(memory.injuriesAndHealth?.[0]?.status, "active");
+  assert.equal(athleteMemoryStructuredSchema.safeParse({
+    injuriesAndHealth: [{ description: "Test", reportedAt: "2026-01-15", status: "unknown" }],
+  }).success, false);
+});
+
+test("structured memory respects limits on categories", () => {
+  const tooManyInjuries = athleteMemoryStructuredSchema.safeParse({
+    injuriesAndHealth: Array.from({ length: 9 }, (_, i) => ({
+      description: `Injury ${i}`,
+      reportedAt: new Date().toISOString(),
+      status: "active" as const,
+    })),
+  });
+  assert.equal(tooManyInjuries.success, false);
+
+  const validInjuries = athleteMemoryStructuredSchema.safeParse({
+    injuriesAndHealth: Array.from({ length: 8 }, (_, i) => ({
+      description: `Injury ${i}`,
+      reportedAt: new Date().toISOString(),
+      status: "active" as const,
+    })),
+  });
+  assert.equal(validInjuries.success, true);
+});
+
+test("structured memory store reads and writes independently from legacy memory", async () => {
+  let writes: UpdateItemCommand["input"][] = [];
+  const store = createAthleteMemoryStore({
+    get: async (command) => {
+      const sk = command.input.Key?.SK?.S;
+      if (sk === "ATHLETE_MEMORY_STRUCTURED") {
+        return { Item: marshall({
+          injuriesAndHealth: [{ description: "Old injury", reportedAt: "2026-01-01T00:00:00Z", status: "resolved" }],
+        }) };
+      }
+      return {};
+    },
+    update: async (command) => {
+      writes.push(command.input);
+    },
+  }, "test-table");
+
+  const structured = await store.getStructured("athlete");
+  assert.deepEqual(structured.injuriesAndHealth?.[0]?.description, "Old injury");
+  assert.deepEqual(structured.injuriesAndHealth?.[0]?.status, "resolved");
+
+  await store.updateStructured("athlete", {
+    injuriesAndHealth: [
+      { description: "Old injury", reportedAt: "2026-01-01T00:00:00Z", status: "resolved" },
+      { description: "New knee issue", reportedAt: "2026-10-27T12:00:00Z", status: "active" },
+    ],
+  });
+
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0]!.UpdateExpression?.includes("injuriesAndHealth"));
+  assert.ok(writes[0]!.UpdateExpression?.includes("goalsAndEvents"));
+  assert.ok(writes[0]!.UpdateExpression?.includes("entityType"));
+  assert.equal(writes[0]!.ExpressionAttributeNames?.["#injuriesAndHealth"], "injuriesAndHealth");
+  assert.deepEqual(unmarshall({ value: writes[0]!.ExpressionAttributeValues![":goalsAndEvents"]! }).value, []);
+});
+
+test("athlete memory block escapes structured values, skips empty categories and stays bounded", () => {
+  const structured = {
+    injuriesAndHealth: [
+      {
+        description: "Right knee <pain> & inflammation",
+        reportedAt: "2026-10-27T10:00:00Z",
+        status: "active" as const,
+      },
+    ],
+    goalsAndEvents: [
+      {
+        description: "Complete 100 miler before \"December\"",
+        targetDate: "2026-12-31",
+        priority: "primary" as const,
+      },
+    ],
+    equipmentAndSetup: [],
+    trainingConstraints: undefined,
+    physiologicalAnchors: undefined,
+  };
+  const block = athleteMemoryBlock({}, structured);
+  assert.ok(block.startsWith("<athlete_memory>"));
+  assert.ok(block.endsWith("</athlete_memory>"));
+  assert.ok(block.includes("&lt;pain&gt;"));
+  assert.ok(block.includes("&amp;"));
+  assert.ok(block.includes("injuriesAndHealth"));
+  assert.ok(block.includes("goalsAndEvents"));
+  assert.equal(block.includes("equipmentAndSetup"), false);
+  assert.equal(block.includes("trainingConstraints"), false);
+  const bytes = new TextEncoder().encode(block).length;
+  assert.ok(bytes <= 2500, `Block size ${bytes} exceeds the memory budget`);
+});
+
+test("memory extraction pre-filter includes Polish athlete topics and ignores coach-only keywords", () => {
+  assert.equal(shouldExtractMemory("Boli mnie kolano", ""), true);
+  assert.equal(shouldExtractMemory("cel maraton", ""), true);
+  assert.equal(shouldExtractMemory("czas 2h", ""), true);
+  assert.equal(shouldExtractMemory("czuję się źle", ""), true);
+  assert.equal(shouldExtractMemory("Boli mnie kolano", "Let's discuss recovery"), true);
+  assert.equal(shouldExtractMemory("OK", "Your power is improving"), false);
+  assert.equal(shouldExtractMemory("Cześć", ""), false);
+  assert.equal(shouldExtractMemory("Chcę opowiedzieć o planach na przyszły rok", ""), true);
+});
+
+test("memory extraction schema requires all bounded categories and validates health status", () => {
+  assert.equal(athleteMemoryExtractionSchema.safeParse({
+    hasRelevantUpdate: true,
+    injuriesAndHealth: [{ description: "Ból kolana", reportedAt: "2026-01-15T10:00:00Z", status: "resolved" }],
+    goalsAndEvents: [],
+    equipmentAndSetup: [],
+    trainingConstraints: [],
+    physiologicalAnchors: [],
+    focus_goal: null,
+    preferred_tone: null,
+    coaching_notes: [],
+  }).success, true);
+  assert.equal(athleteMemoryExtractionSchema.safeParse({ hasRelevantUpdate: false }).success, false);
+  assert.equal(athleteMemoryExtractionSchema.safeParse({
+    hasRelevantUpdate: true,
+    injuriesAndHealth: [{ description: "Ból kolana", reportedAt: "2026-01-15", status: "resolved" }],
+    goalsAndEvents: [],
+    equipmentAndSetup: [],
+    trainingConstraints: [],
+    physiologicalAnchors: [],
+    focus_goal: null,
+    preferred_tone: null,
+    coaching_notes: [],
+  }).success, false);
+});
+
+test("full target memory updates injury status and removes superseded entries", () => {
+  const current = athleteMemoryStructuredSchema.parse({
+    injuriesAndHealth: [
+      { description: "Knee pain", reportedAt: "2026-01-15T10:00:00Z", status: "active" },
+      { description: "Old ankle pain", reportedAt: "2025-11-01T10:00:00Z", status: "resolved" },
+    ],
+    goalsAndEvents: [{ description: "Old race", targetDate: "2026-06-01" }],
+  });
+  const merged = mergeAthleteMemoryState(current, {
+    hasRelevantUpdate: true,
+    injuriesAndHealth: [
+      { description: "Knee pain", reportedAt: "2026-01-15T10:00:00Z", status: "resolved" },
+    ],
+    goalsAndEvents: [{ description: "New race", targetDate: "2027-05-01", priority: "primary" }],
+    equipmentAndSetup: [],
+    trainingConstraints: [],
+    physiologicalAnchors: [],
+    focus_goal: null,
+    preferred_tone: null,
+    coaching_notes: [],
+  });
+  assert.deepEqual(merged.injuriesAndHealth, [
+    { description: "Knee pain", reportedAt: "2026-01-15T10:00:00Z", status: "resolved" },
+  ]);
+  assert.deepEqual(merged.goalsAndEvents, [
+    { description: "New race", targetDate: "2027-05-01", priority: "primary" },
+  ]);
+  assert.deepEqual(merged.equipmentAndSetup, []);
+});
+
+test("no durable memory update preserves the entire existing state", () => {
+  const current = athleteMemoryStructuredSchema.parse({
+    injuriesAndHealth: [{ description: "Knee pain", reportedAt: "2026-01-15T10:00:00Z", status: "active" }],
+    goalsAndEvents: [{ description: "Half marathon", targetDate: "2027-04-15", priority: "primary" }],
+    equipmentAndSetup: [{ type: "bike", description: "Gravel bike" }],
+    trainingConstraints: [{ description: "No training on Wednesdays" }],
+    physiologicalAnchors: [{ metric: "FTP", value: 250, unit: "W", source: "user_stated" }],
+  });
+  const preserved = mergeAthleteMemoryState(current, {
+    hasRelevantUpdate: false,
+    injuriesAndHealth: [],
+    goalsAndEvents: [],
+    equipmentAndSetup: [],
+    trainingConstraints: [],
+    physiologicalAnchors: [],
+    focus_goal: null,
+    preferred_tone: null,
+    coaching_notes: [],
+  });
+  assert.deepEqual(preserved, current);
 });

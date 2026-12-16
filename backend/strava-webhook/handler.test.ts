@@ -62,7 +62,15 @@ test("Strava event ingestion", async (context) => {
     }
     writes.set(key, command);
   });
-  const ingest = createHandler(store);
+  
+  const mockResolveUserId = async (
+    _deps: any,
+    _tableName: string,
+    _provider: string,
+    _providerAccountId: string,
+  ) => "test-user";
+  
+  const ingest = createHandler(store, mockResolveUserId);
 
   await context.test(
     "stores an event and acknowledges concurrent duplicate deliveries",
@@ -74,7 +82,7 @@ test("Strava event ingestion", async (context) => {
       );
       assert.equal(writes.size, 1);
       const command = [...writes.values()][0]!;
-      assert.equal(command.input.Item?.PK?.S, "STRAVA#ATHLETE#456");
+      assert.equal(command.input.Item?.PK?.S, "USER#test-user");
       assert.equal(command.input.Item?.status?.S, "RECEIVED");
       assert.deepEqual(
         JSON.parse(command.input.Item?.payload?.S ?? ""),
@@ -210,7 +218,8 @@ test("Strava event ingestion", async (context) => {
         release = resolve;
       });
       let acknowledged = false;
-      const result = createHandler(async () => pending)(post()).then(
+      const mockResolveUserId = async () => "test-user";
+      const result = createHandler(async () => pending, mockResolveUserId)(post()).then(
         (response) => {
           acknowledged = true;
           return response;
@@ -230,12 +239,12 @@ test("Strava event ingestion", async (context) => {
       const failingStore = createEventStore(async () => {
         throw new Error("private-database-error");
       });
-      const response = await createHandler(failingStore)(post());
+      const mockResolveUserId = async () => "test-user";
+      const response = await createHandler(failingStore, mockResolveUserId)(post());
       assert.equal(response.statusCode, 503);
       assert.equal(response.body?.includes("private-database-error"), false);
-      assert.deepEqual(logger.mock.calls[0]?.arguments, [
-        "strava_webhook_persistence_failed",
-      ]);
+      assert.equal(logger.mock.calls[0]?.arguments[0], "strava_webhook_persistence_failed");
+      assert.equal(logger.mock.calls[0]?.arguments[1]?.type, "Error");
     },
   );
 

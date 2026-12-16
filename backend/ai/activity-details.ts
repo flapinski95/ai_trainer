@@ -182,12 +182,11 @@ export async function loadActivityTelemetry(
 
 export async function requestActivityDetails(
   userId: string,
-  focusedActivityId: string,
   input: z.infer<typeof activityDetailsInputSchema>,
   signal: AbortSignal,
   providerHint?: "strava" | "garmin",
 ) {
-  if (input.activityId !== focusedActivityId || !/^[A-Za-z0-9_-]{1,64}$/.test(input.activityId))
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(input.activityId))
     return { status: "activity_not_found" as const };
   const settings = authSettings();
   if (!settings) return { status: "unavailable" as const };
@@ -196,6 +195,42 @@ export async function requestActivityDetails(
     requestHandler: { connectionTimeout: 1000, requestTimeout: 3000 } });
   const PK = `USER#${userId}`;
   try {
+    const owned = await client.send(new QueryCommand({
+      TableName: settings.DYNAMODB_TABLE_NAME,
+      KeyConditionExpression: "PK = :user AND begins_with(SK, :activity)",
+      ExpressionAttributeValues: marshall({ ":user": PK, ":activity": `ACTIVITY#` }),
+      ConsistentRead: true,
+      Limit: 1,
+    }), { abortSignal: abortSignal instanceof AbortSignal ? abortSignal : AbortSignal.timeout(3000) });
+    
+    const activityExists = (owned.Items ?? []).some((item) => {
+      const data = unmarshall(item);
+      return data.activityId === input.activityId && data.entityType === "WORKOUT" && data.status === "ACTIVE";
+    });
+    
+    if (!activityExists) {
+      const readActivities = async (provider: "strava" | "garmin"): Promise<boolean> => {
+        const result = await client.send(new QueryCommand({
+          TableName: settings.DYNAMODB_TABLE_NAME,
+          KeyConditionExpression: "PK = :user AND SK = :key",
+          ExpressionAttributeValues: marshall({ ":user": PK, ":key": `ACTIVITY#${provider.toUpperCase()}#${input.activityId}` }),
+          ConsistentRead: true,
+          Limit: 1,
+        }), { abortSignal: abortSignal instanceof AbortSignal ? abortSignal : AbortSignal.timeout(3000) });
+        const item = result.Items?.[0];
+        return item?.entityType?.S === "WORKOUT" && item.status?.S === "ACTIVE";
+      };
+      
+      const [stravaExists, garminExists] = await Promise.all([
+        providerHint === "garmin" ? Promise.resolve(false) : readActivities("strava"),
+        providerHint === "strava" ? Promise.resolve(false) : readActivities("garmin"),
+      ]);
+      
+      if (!stravaExists && !garminExists) {
+        return { status: "activity_not_found" as const };
+      }
+    }
+
     const loaded = await loadActivityTelemetry(userId, input.activityId, {
       signal: abortSignal, requireDetail: input.requestedFields.includes("segment_efforts"), requirePersistence: true, provider: providerHint,
     });

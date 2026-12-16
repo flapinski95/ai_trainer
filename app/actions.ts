@@ -2,13 +2,12 @@
 
 import { AuthError } from "next-auth";
 import { redirect } from "next/navigation";
-import { auth, signIn, signOut } from "@/auth";
+import { auth, signOut } from "@/auth";
 import { authSettings } from "@/lib/server-config";
 import { authStore } from "@/lib/auth-store";
 import { historyStore } from "@/lib/history-store";
 import { requestStravaBackfill } from "@/backend/strava/backfill";
 import { revalidatePath } from "next/cache";
-import { garminAuthorizationRedirect } from "@/backend/auth/garmin";
 import { aiProviders } from "@/backend/ai/credentials";
 import type { AIProvider } from "@/backend/ai/credentials";
 import { aiCredentialStore } from "@/lib/ai-credential-store";
@@ -102,26 +101,49 @@ export async function deleteAIKey(formData: FormData) {
 export async function connectStrava() {
   if (!authSettings()?.strava) redirect("/settings?error=configuration");
   try {
-    await signIn("strava", { redirectTo: "/settings" });
+    redirect("/api/integrations/strava/connect");
   } catch (error) {
     if (error instanceof AuthError) redirect("/settings?error=authentication");
     throw error;
   }
-}
-
-export async function logout() {
-  await signOut({ redirectTo: "/" });
 }
 
 export async function connectGarmin() {
   if (!authSettings()?.garmin) redirect("/settings?error=configuration");
   try {
-    const destination = await signIn("garmin", { redirectTo: "/settings", redirect: false });
-    redirect(garminAuthorizationRedirect(destination));
+    redirect("/api/integrations/garmin/connect");
   } catch (error) {
     if (error instanceof AuthError) redirect("/settings?error=authentication");
     throw error;
   }
+}
+
+async function disconnectIntegration(provider: "strava" | "garmin") {
+  const session = await auth();
+  if (!session?.user.id) redirect("/settings?error=authentication");
+  try {
+    await authStore().deleteConnection(session.user.id, provider);
+  } catch (error) {
+    console.error("integration_disconnect_failed", {
+      provider,
+      type: error instanceof Error ? error.name : "UnknownError",
+    });
+    redirect("/settings?error=disconnect-failed");
+  }
+  revalidatePath("/settings");
+  redirect(`/settings?integration=${provider}-disconnected`);
+}
+
+export async function disconnectStrava() {
+  await disconnectIntegration("strava");
+}
+
+export async function disconnectGarmin() {
+  await disconnectIntegration("garmin");
+}
+
+export async function logout() {
+  await signOut({ redirectTo: "/login" });
 }
 
 export async function synchronizeHistory(_previous: { message: string }) {
@@ -135,6 +157,7 @@ export async function synchronizeHistory(_previous: { message: string }) {
       historyStore(),
       session.user.id,
       connection.scopes.includes("activity:read_all"),
+      { retryWaiting: true },
     );
     revalidatePath("/settings");
     return {

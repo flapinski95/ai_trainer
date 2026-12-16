@@ -27,9 +27,8 @@ export function HistorySync({
   });
   const [, startTransition] = useTransition();
   const router = useRouter();
-  const active = Boolean(
-    status && ["QUEUED", "RUNNING", "WAITING"].includes(status.state),
-  );
+  const busy = status?.state === "QUEUED" || status?.state === "RUNNING";
+  const active = busy || status?.state === "WAITING";
   useEffect(() => {
     if (!active) return;
     const timer = setInterval(
@@ -80,7 +79,7 @@ export function HistorySync({
             type="submit"
             className="history-button"
             title="Synchronizuj historię treningową"
-            disabled={pending || active || unavailable}
+            disabled={pending || busy || unavailable}
           >
             {pending ? (
               <LoaderCircle size={14} className="pending-icon" />

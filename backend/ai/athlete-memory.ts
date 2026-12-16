@@ -19,41 +19,64 @@ export const derivedMetricsSchema = z.object({
 
 const injuryStatusSchema = z.enum(["active", "resolved", "monitoring"]);
 const injuryEntrySchema = z.object({
+  id: z.string().trim().min(1).max(60).optional(),
   description: z.string().trim().min(1).max(300),
   reportedAt: z.string().datetime(),
   status: injuryStatusSchema,
 });
 
 const goalEntrySchema = z.object({
+  id: z.string().trim().min(1).max(60).optional(),
   description: z.string().trim().min(1).max(300),
   targetDate: z.string().date().optional(),
   priority: z.enum(["primary", "secondary"]).optional(),
 });
 
 const equipmentEntrySchema = z.object({
+  id: z.string().trim().min(1).max(60).optional(),
   type: z.string().trim().min(1).max(100),
   description: z.string().trim().min(1).max(300),
   acquiredDate: z.string().date().optional(),
 });
 
 const constraintEntrySchema = z.object({
+  id: z.string().trim().min(1).max(60).optional(),
   description: z.string().trim().min(1).max(300),
   affectsWeekdays: z.array(z.enum(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])).optional(),
 });
 
 const physiologicalAnchorSchema = z.object({
+  id: z.string().trim().min(1).max(60).optional(),
   metric: z.string().trim().min(1).max(100),
   value: z.number().optional(),
   unit: z.string().trim().min(1).max(20).optional(),
   source: z.enum(["inferred_from_workouts", "user_stated", "configured"]).optional(),
 });
 
+const injuriesAndHealthSchema = z.array(injuryEntrySchema).max(8);
+const goalsAndEventsSchema = z.array(goalEntrySchema).max(8);
+const equipmentAndSetupSchema = z.array(equipmentEntrySchema).max(8);
+const trainingConstraintsSchema = z.array(constraintEntrySchema).max(5);
+const physiologicalAnchorsSchema = z.array(physiologicalAnchorSchema).max(8);
+
 export const athleteMemoryStructuredSchema = z.object({
-  injuriesAndHealth: z.array(injuryEntrySchema).max(8).optional(),
-  goalsAndEvents: z.array(goalEntrySchema).max(8).optional(),
-  equipmentAndSetup: z.array(equipmentEntrySchema).max(8).optional(),
-  trainingConstraints: z.array(constraintEntrySchema).max(5).optional(),
-  physiologicalAnchors: z.array(physiologicalAnchorSchema).max(8).optional(),
+  injuriesAndHealth: injuriesAndHealthSchema.optional(),
+  goalsAndEvents: goalsAndEventsSchema.optional(),
+  equipmentAndSetup: equipmentAndSetupSchema.optional(),
+  trainingConstraints: trainingConstraintsSchema.optional(),
+  physiologicalAnchors: physiologicalAnchorsSchema.optional(),
+});
+
+export const athleteMemoryExtractionSchema = z.object({
+  hasRelevantUpdate: z.boolean(),
+  injuriesAndHealth: injuriesAndHealthSchema,
+  goalsAndEvents: goalsAndEventsSchema,
+  equipmentAndSetup: equipmentAndSetupSchema,
+  trainingConstraints: trainingConstraintsSchema,
+  physiologicalAnchors: physiologicalAnchorsSchema,
+  focus_goal: z.string().trim().min(1).max(160).nullable(),
+  preferred_tone: z.string().trim().min(1).max(80).nullable(),
+  coaching_notes: z.array(z.string().trim().min(1).max(200)).max(5),
 });
 
 export const athleteMemorySchema = z.object({
@@ -65,14 +88,104 @@ export const athleteMemorySchema = z.object({
 
 export type AthleteMemory = z.infer<typeof athleteMemorySchema>;
 export type AthleteMemoryStructured = z.infer<typeof athleteMemoryStructuredSchema>;
+export type AthleteMemoryExtraction = z.infer<typeof athleteMemoryExtractionSchema>;
 export type DerivedMetrics = z.infer<typeof derivedMetricsSchema>;
 
-export function athleteMemoryBlock(memory: AthleteMemory): string {
+const durableMemoryKeywordPattern = /(?:^|[^\p{L}\p{N}])(?:training\p{L}*|workout\p{L}*|ride\p{L}*|run\p{L}*|cycling\p{L}*|running\p{L}*|power|watts?|heart[\s-]?rate|hrv|zone\p{L}*|interval\p{L}*|endurance|tempo|threshold|lthr|ftp|pace|cadence|recovery|rest\p{L}*|sleep\p{L}*|stress|fatigue|soreness|pain|injur\p{L}*|ache\p{L}*|illness|equipment|bike\p{L}*|shoe\p{L}*|trainer|pedal\p{L}*|race\p{L}*|event\p{L}*|goal\p{L}*|target\p{L}*|fit|fitting|training|trening\p{L}*|jazd\p{L}*|biegan\p{L}*|bieg\p{L}*|moc\p{L}*|wat\p{L}*|t[eę]tn\p{L}*|serc\p{L}*|stref\p{L}*|interwał\p{L}*|interwal\p{L}*|wytrzymał\p{L}*|wytrzymal\p{L}*|regenerac\p{L}*|odpoczyn\p{L}*|sen\p{L}*|zm[eę]czen\p{L}*|zmeczen\p{L}*|ból\p{L}*|bol\p{L}*|kontuz\p{L}*|uraz\p{L}*|chorob\p{L}*|sprz[eę]t\p{L}*|sprzet\p{L}*|rower\p{L}*|but\p{L}*|zawod\p{L}*|wyścig\p{L}*|wyscig\p{L}*|start\p{L}*|cel\p{L}*|maraton\p{L}*|odczuc\p{L}*|samopoczuc\p{L}*|czuj\p{L}*|czas\p{L}*|godzin\p{L}*|minut\p{L}*|tygod\p{L}*|week\p{L}*|hour\p{L}*|duration\p{L}*|ftp|lthr|hrv|z[1-7]|kolano|ścięgno|achilles|plecy|sen|zmęczenie|regeneracja|tydzień|godziny|strefy|próg|tętno|LTHR|żaden|trenażer|siodło|pomiar|mocy|buty)(?=$|[^\p{L}\p{N}])/iu;
+
+export function shouldExtractMemory(userPrompt: string, _assistantResponse: string): boolean {
+  const prompt = userPrompt.trim();
+  return [...prompt].length >= 18 || durableMemoryKeywordPattern.test(prompt);
+}
+
+const memoryCategories = [
+  "injuriesAndHealth",
+  "goalsAndEvents",
+  "equipmentAndSetup",
+  "trainingConstraints",
+  "physiologicalAnchors",
+] as const;
+
+export function mergeAthleteMemoryState(
+  current: AthleteMemoryStructured,
+  extraction: AthleteMemoryExtraction,
+): AthleteMemoryStructured {
+  const parsed = athleteMemoryExtractionSchema.parse(extraction);
+  if (!parsed.hasRelevantUpdate) return athleteMemoryStructuredSchema.parse(current);
+
+  const mergeCategory = <T extends { id?: string }>(
+    currentEntries: T[] | undefined,
+    newEntries: T[],
+  ): T[] => {
+    const entriesWithId = newEntries.filter((e) => e.id);
+    const entriesWithoutId = newEntries.filter((e) => !e.id);
+    
+    if (entriesWithId.length === 0) {
+      return entriesWithoutId;
+    }
+
+    const byId = new Map<string, T>();
+    for (const entry of currentEntries ?? []) {
+      if (entry.id) {
+        byId.set(entry.id, entry);
+      }
+    }
+
+    for (const entry of entriesWithId) {
+      if (entry.id) {
+        byId.set(entry.id, entry);
+      }
+    }
+
+    return [...Array.from(byId.values()), ...entriesWithoutId];
+  };
+
+  return athleteMemoryStructuredSchema.parse({
+    injuriesAndHealth: mergeCategory(current.injuriesAndHealth, parsed.injuriesAndHealth),
+    goalsAndEvents: mergeCategory(current.goalsAndEvents, parsed.goalsAndEvents),
+    equipmentAndSetup: mergeCategory(current.equipmentAndSetup, parsed.equipmentAndSetup),
+    trainingConstraints: mergeCategory(current.trainingConstraints, parsed.trainingConstraints),
+    physiologicalAnchors: mergeCategory(current.physiologicalAnchors, parsed.physiologicalAnchors),
+  });
+}
+
+function escapeMemoryValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value.replace(/[<>&]/g,
+      (character) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[character]!);
+  }
+  if (Array.isArray(value)) return value.map(escapeMemoryValue);
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, escapeMemoryValue(item)]));
+  }
+  return value;
+}
+
+export function athleteMemoryBlock(memory: AthleteMemory, structured: AthleteMemoryStructured = {}): string {
   const value = athleteMemorySchema.parse(memory);
-  const serialize = () => `<athlete_memory>${JSON.stringify(value).replace(/[<>&]/g,
-    (character) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[character]!)}</athlete_memory>`;
+  const structuredValue = athleteMemoryStructuredSchema.parse(structured);
+  const combined: Record<string, unknown> = { ...value };
+  for (const category of memoryCategories) {
+    const entries = structuredValue[category];
+    if (entries?.length) combined[category] = [...entries];
+  }
+  const serialize = () => `<athlete_memory>${JSON.stringify(escapeMemoryValue(combined))}</athlete_memory>`;
   const encoder = new TextEncoder();
-  while (encoder.encode(serialize()).length > 1100) {
+  while (encoder.encode(serialize()).length > 2500) {
+    const category = memoryCategories
+      .filter((key) => Array.isArray(combined[key]) && (combined[key] as unknown[]).length > 0)
+      .sort((left, right) => (combined[right] as unknown[]).length - (combined[left] as unknown[]).length)[0];
+    if (category) {
+      (combined[category] as unknown[]).shift();
+      if (!(combined[category] as unknown[]).length) delete combined[category];
+    } else if (value.coaching_notes?.length) value.coaching_notes.shift();
+    else if (value.derived_metrics?.key_segments_benchmarks?.length) value.derived_metrics.key_segments_benchmarks.pop();
+    else if (value.preferred_tone) delete value.preferred_tone;
+    else if (value.focus_goal) value.focus_goal = value.focus_goal.slice(0, Math.floor(value.focus_goal.length / 2)) || undefined;
+    else break;
+    Object.assign(combined, value);
+  }
+  while (encoder.encode(serialize()).length > 1100 && memoryCategories.every((key) => !combined[key])) {
     if (value.coaching_notes?.length) value.coaching_notes.shift();
     else if (value.derived_metrics?.key_segments_benchmarks?.length) value.derived_metrics.key_segments_benchmarks.pop();
     else if (value.preferred_tone) delete value.preferred_tone;
@@ -167,7 +280,7 @@ export function createAthleteMemoryStore(dependencies: Dependencies, tableName: 
     async updateStructured(userId: string, memory: AthleteMemoryStructured) {
       const parsed = athleteMemoryStructuredSchema.parse(memory);
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const { memory: current, revision } = await readStructured(userId);
+        const { revision } = await readStructured(userId);
         const updates = ["#revision = :next", "memoryUpdatedAt = :now", "entityType = :type"];
         const names: Record<string, string> = { "#revision": "memoryRevision" };
         const values: Record<string, AttributeValue> = {
@@ -179,9 +292,8 @@ export function createAthleteMemoryStore(dependencies: Dependencies, tableName: 
         
         const categories = ["injuriesAndHealth", "goalsAndEvents", "equipmentAndSetup", "trainingConstraints", "physiologicalAnchors"] as const;
         for (const category of categories) {
-          if (!parsed[category]?.length) continue;
           names[`#${category}`] = category;
-          values[`:${category}`] = marshall({ value: parsed[category] }).value!;
+          values[`:${category}`] = marshall({ value: parsed[category] ?? [] }).value!;
           updates.push(`#${category} = :${category}`);
         }
         
