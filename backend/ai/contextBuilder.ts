@@ -11,7 +11,8 @@ import { activityDiscipline } from "../workouts/activities";
 import { athleteMemoryBlock, createAthleteMemoryStore, deriveAthleteMetrics, type AthleteMemory } from "./athlete-memory";
 import { athletePhysiologySchema, buildAthleteZones, classifyZone, type AthleteZones } from "../../lib/athlete-zones";
 import { zoneDistributionSchema } from "../workouts/telemetry";
-import { fetchStravaActivityDetail } from "../strava/detail";
+import { loadActivityTelemetry } from "./activity-details";
+import { computeEffortDynamics, type EffortDynamics, type EffortSegment } from "./effort-dynamics";
 
 type DataRecord = Record<string, unknown>;
 type MetricValue = string | number | boolean | MetricValue[] | { [key: string]: MetricValue };
@@ -382,11 +383,23 @@ function activityMetrics(data: DataRecord, preferences: AIDataPreferences, zones
   return values;
 }
 
+function effortDynamicsXml(dynamics: EffortDynamics | undefined): string {
+  if (!dynamics) return `<effort_dynamics${xmlAttributes({ status: "unavailable", reason: "no_aligned_time_streams_or_too_short" })}/>`;
+  const { first_half: first, second_half: second, cadence, ...summary } = dynamics;
+  const half = (index: number, segment: EffortSegment) => `<half${xmlAttributes({ index, ...segment,
+    moving_time: exactDurationLabel(segment.moving_time_s), cadence_unit: segment.avg_cadence === undefined ? undefined : cadence?.unit })}/>`;
+  return `<effort_dynamics${xmlAttributes({ status: "computed", ...summary, moving_time: exactDurationLabel(summary.moving_time_s),
+    peak_hr_role: summary.peak_hr_bpm === undefined ? undefined : "observed_peak_not_hrmax",
+    decoupling_rule: summary.aerobic_decoupling_pct === undefined ? undefined : "positive_means_output_per_beat_fell_in_second_half" })}>`
+    + `${half(1, first)}${half(2, second)}${cadence ? `<cadence_dynamics${xmlAttributes(cadence)}/>` : ""}</effort_dynamics>`;
+}
+
 export async function buildUserContextDetails(
   userId: string,
   preferences: AIDataPreferences = defaultAIDataPreferences,
   onRecovery?: () => void,
   signal?: AbortSignal,
+  recoveryDate?: string,
 ): Promise<{ xml: string; recoveryDays: number; workouts: number }> {
   const settings = authSettings();
   if (!settings) throw new Error("Authentication is not configured");
@@ -396,7 +409,7 @@ export async function buildUserContextDetails(
   const kms = new KMSClient(options);
   const partition = `USER#${userId}`;
   const now = new Date();
-  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+  const today = recoveryDate ?? new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Warsaw", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
   const firstDate = new Date(`${today}T00:00:00Z`);
   firstDate.setUTCDate(firstDate.getUTCDate() - 13);
   const query = (command: QueryCommand) => client.send(command, { abortSignal });
@@ -558,8 +571,9 @@ export async function buildUserContext(
   preferences: AIDataPreferences = defaultAIDataPreferences,
   onRecovery?: (summary: { recoveryDays: number; workouts: number }) => void,
   signal?: AbortSignal,
+  recoveryDate?: string,
 ): Promise<string> {
-  const context = await buildUserContextDetails(userId, preferences, undefined, signal);
+  const context = await buildUserContextDetails(userId, preferences, undefined, signal, recoveryDate);
   onRecovery?.({ recoveryDays: context.recoveryDays, workouts: context.workouts });
   return context.xml;
 }
@@ -570,7 +584,7 @@ export async function buildSingleActivityContext(
   activityId: string,
   preferences: AIDataPreferences = defaultAIDataPreferences,
   signal?: AbortSignal,
-  options: { fetchDetails?: boolean } = {},
+  options: { fetchDetails?: boolean; provider?: "strava" | "garmin" } = {},
 ): Promise<string | null> {
   if (!singleActivityIdPattern.test(activityId)) return null;
   const settings = authSettings();
@@ -593,20 +607,34 @@ export async function buildSingleActivityContext(
     return item ? record(unmarshall(item)) : null;
   };
   const [strava, garmin, profile] = await Promise.all([
-    readItem(`ACTIVITY#STRAVA#${activityId}`),
-    readItem(`ACTIVITY#GARMIN#${activityId}`),
+    options.provider === "garmin" ? null : readItem(`ACTIVITY#STRAVA#${activityId}`),
+    options.provider === "strava" ? null : readItem(`ACTIVITY#GARMIN#${activityId}`),
     readItem("METADATA").then((item) => item ?? {}).catch((): DataRecord => ({})),
   ]);
   const stored = [strava, garmin].find((item) => item !== null && item.entityType === "WORKOUT" && item.status === "ACTIVE");
   if (!stored) return null;
   let data = record(stored);
-  if (options.fetchDetails !== false && data.provider === "strava" && (data.detailLevel !== "DETAIL" || !Array.isArray(data.segment_efforts))) {
+  let dynamicsXml = "";
+  if (options.fetchDetails !== false) {
     const detailSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000);
-    const detail = await fetchStravaActivityDetail(userId, activityId, settings, detailSignal).catch((error: unknown) => {
-      console.warn("strava_detail_fetch_failed", { type: error instanceof Error ? error.name : "UnknownError" });
-      return null;
-    });
-    if (detail) data = { ...data, ...Object.fromEntries(Object.entries(detail).filter(([, value]) => value !== undefined)) };
+    const loaded = await loadActivityTelemetry(userId, activityId, { signal: detailSignal, requireDetail: true, requirePersistence: false, provider: options.provider })
+      .catch((error: unknown) => {
+        signal?.throwIfAborted();
+        console.warn("activity_telemetry_load_failed", { type: error instanceof Error ? error.name : "UnknownError" });
+        return null;
+      });
+    if (loaded?.status === "ok") {
+      data = { ...data, ...Object.fromEntries(Object.entries(loaded.telemetry.data).filter(([, value]) => value !== undefined)) };
+      const dynamics = computeEffortDynamics({
+        streams: loaded.telemetry.streams,
+        running: loaded.telemetry.running,
+        powerMeasured: data.device_watts === true,
+        cadenceMultiplier: loaded.telemetry.cadenceMultiplier,
+      });
+      dynamicsXml = effortDynamicsXml(dynamics);
+    } else {
+      dynamicsXml = effortDynamicsXml(undefined);
+    }
   }
   const physiology = athletePhysiologySchema.safeParse(profile);
   const zones = buildAthleteZones(physiology.success ? physiology.data : {});
@@ -634,5 +662,5 @@ export async function buildSingleActivityContext(
     power: zones.power,
     interval_rule: "above < value <= up_to; missing up_to means unbounded",
   }) : { shared: false });
-  return `<single_activity_focus>${zonesXml}${profileXml}${activityXml(values, true)}</single_activity_focus>`;
+  return `<single_activity_focus>${zonesXml}${profileXml}${activityXml(values, true)}${dynamicsXml}</single_activity_focus>`;
 }

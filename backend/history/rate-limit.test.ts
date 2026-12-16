@@ -18,7 +18,7 @@ test("history atomically reserves read and overall budgets while leaving a webho
           command.input.TransactItems?.map(
             (item) => item.Update?.ExpressionAttributeValues?.[":limit"]?.N,
           ),
-          ["360", "3600", "180", "1800"],
+          ["90", "3600", "90", "1800"],
         );
       },
     },

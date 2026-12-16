@@ -20,9 +20,13 @@ export const activityStreamsSchema = z.object({
   heartrate: streamSchema.optional(),
   cadence: streamSchema.optional(),
   watts: streamSchema.optional(),
+  velocity_smooth: streamSchema.optional(),
+  distance: streamSchema.optional(),
+  altitude: streamSchema.extend({ data: z.array(z.number().finite().nullable()).max(10000) }).optional(),
 });
 export type ActivityStreams = z.infer<typeof activityStreamsSchema>;
 export type ActivityStreamKey = keyof ActivityStreams;
+export const activityStreamKeys = ["heartrate", "cadence", "watts", "velocity_smooth", "distance"] as const satisfies readonly Exclude<ActivityStreamKey, "time">[];
 
 type Settings = {
   AWS_REGION: string;
@@ -98,9 +102,9 @@ export async function fetchStravaActivityDetail(
         { Update: {
           TableName: settings.DYNAMODB_TABLE_NAME,
           Key: marshall({ PK: `USER#${userId}`, SK: `TELEMETRY#STRAVA#${activityId}` }),
-          UpdateExpression: "SET #streams = :streams, updatedAt = :updated, entityType = :type",
+          UpdateExpression: "SET #streams = :streams, streamKeys = :keys, updatedAt = :updated, entityType = :type",
           ExpressionAttributeNames: { "#streams": "streams" },
-          ExpressionAttributeValues: marshall({ ":streams": streams, ":updated": new Date().toISOString(), ":type": "STRAVA_TELEMETRY" }),
+          ExpressionAttributeValues: marshall({ ":streams": streams, ":keys": streamKeys, ":updated": new Date().toISOString(), ":type": "STRAVA_TELEMETRY" }),
         } },
       ] }), { abortSignal });
     }

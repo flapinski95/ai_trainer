@@ -42,7 +42,7 @@ export function createStravaClient(
         throw error;
       }
     },
-    fetchStreams: (id: number, token: string, keys: ("time" | "heartrate" | "cadence" | "watts")[]) =>
+    fetchStreams: (id: number, token: string, keys: ("time" | "heartrate" | "cadence" | "watts" | "velocity_smooth" | "distance" | "altitude")[]) =>
       read(`activities/${id}/streams?${new URLSearchParams({ keys: keys.join(","), key_by_type: "true", resolution: "medium" })}`, token),
     fetchAthlete: (token: string) => read("athlete", token),
     listActivities: (

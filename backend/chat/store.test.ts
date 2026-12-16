@@ -7,6 +7,24 @@ import type {
 } from "@aws-sdk/client-dynamodb";
 import { chatRegenerationContext, createChatStore } from "./store";
 
+test("stores optional workout context and reads it only from the selected user's session", async () => {
+  let item: PutItemCommand["input"]["Item"];
+  const store = createChatStore({
+    put: async (command) => { item = command.input.Item; },
+    transact: async () => undefined,
+    query: async (command) => {
+      assert.deepEqual(command.input.ExpressionAttributeValues?.[":chat"], item?.SK);
+      return item && command.input.ExpressionAttributeValues?.[":user"]?.S === item.PK?.S ? { Items: [item] } : {};
+    },
+  }, "test-table");
+  const context = { kind: "activity", id: "fit-123", provider: "garmin" } as const;
+  const session = await store.createSession("athlete", "Odprawa", context);
+  assert.deepEqual(await store.sessionContext("athlete", session.sessionId), context);
+  assert.equal(await store.sessionContext("other", session.sessionId), undefined);
+  const legacy = await store.createSession("athlete", "Bez kontekstu");
+  assert.equal(await store.sessionContext("athlete", legacy.sessionId), undefined);
+});
+
 test("creates a user-owned chat session with stable schema keys", async () => {
   let write: PutItemCommand | undefined;
   const store = createChatStore(
@@ -82,13 +100,14 @@ test("lists sessions newest-updated first and queries only messages in one sessi
               },
               {
                 sessionId: { S: "new" },
+                archived: { BOOL: false },
                 title: { S: "Newer" },
                 createdAt: { S: "2026-02-01T00:00:00.000Z" },
                 updatedAt: { S: "2026-02-02T00:00:00.000Z" },
                 messageCount: { N: "1" },
               },
             ],
-          };
+          } as any;
         return {
           Items: [
             {

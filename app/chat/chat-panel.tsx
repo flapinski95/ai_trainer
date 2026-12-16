@@ -4,13 +4,17 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { Archive, ArchiveRestore, ArrowUp, Brain, Check, ChevronDown, Copy, History, LoaderCircle, MessageCircle, Orbit, Plus, RotateCw, Sparkles } from "lucide-react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import Link from "next/link";
 import type { AIProvider } from "@/backend/ai/credentials";
 import { chatModels, defaultChatModels } from "@/backend/ai/models";
 import { readModelPreference, saveModelPreference } from "../ai-model-preferences";
 import { readAIDataPreferences } from "@/lib/ai-data-preferences";
 import { ThinkingStepper, type CoachMessage } from "./thinking-stepper";
+import type { ChatContextView } from "@/backend/chat/context";
+import { activityDate, activityHref } from "../activities/presentation";
+import { CoachMarkdown } from "./coach-markdown";
+import { entryPrompts } from "./entry-prompts";
+import { Skeleton } from "@/components/loading-skeleton";
 import styles from "./chat.module.css";
 
 type ChatSession = { sessionId: string; title: string; updatedAt: string; archived?: boolean };
@@ -36,7 +40,9 @@ function chatErrorMessage(message: string) {
     provider_model_not_found: "Wybrany model nie istnieje lub nie jest dostępny dla tego klucza (404). Wybierz inny model.",
     provider_invalid_request: "Dostawca AI odrzucił żądanie (400). Sprawdź model i konfigurację klucza.",
     provider_timeout: "Upłynął czas oczekiwania na model. Spróbuj ponownie później.",
-    provider_unavailable: "Model jest przeciążony lub chwilowo niedostępny. Spróbuj ponownie później.",
+    provider_unavailable: "Dostawca jest chwilowo niedostępny (503). Spróbuj ponownie później.",
+    authentication_required: "Sesja wygasła. Zaloguj się ponownie w profilu.",
+    activity_not_found: "Trening z tej odprawy nie jest już dostępny.",
   };
   return Object.entries(errors).find(([code]) => message.toLowerCase().includes(code))?.[1]
     ?? "Nie udało się uzyskać odpowiedzi modelu. Spróbuj ponownie lub wybierz inny model.";
@@ -86,13 +92,16 @@ function toUIMessages(messages: ChatMessage[]): CoachMessage[] {
   }));
 }
 
-export function ChatPanel({ providers, initialSessionId, initialActivityId, userId }: { providers: AIProvider[]; initialSessionId?: string; initialActivityId?: string; userId: string }) {
-  const [activityId, setActivityId] = useState<string | null>(initialSessionId ? null : initialActivityId ?? null);
+export function ChatPanel({ providers, initialSessionId, initialContext, initialDraft, userId }: { providers: AIProvider[]; initialSessionId?: string; initialContext?: ChatContextView; initialDraft?: string; userId: string }) {
+  const [context, setContext] = useState(initialContext);
+  const [away, setAway] = useState(false);
+  const [historyAttempt, setHistoryAttempt] = useState(0);
+  const [retry, setRetry] = useState<{ kind: "send"; content: string } | { kind: "regenerate"; id: string } | { kind: "history"; id?: string }>();
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [provider, setProvider] = useState<AIProvider>(providers[0] ?? "openai");
   const [modelId, setModelId] = useState<string>(defaultChatModels[providers[0] ?? "openai"]);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(initialSessionId ? "" : initialDraft ?? "");
   const [error, setError] = useState("");
   const [preparing, setPreparing] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -101,7 +110,6 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
   const [pendingArchive, setPendingArchive] = useState<string | null>(null);
   const [archiveError, setArchiveError] = useState("");
   const [historyNotice, setHistoryNotice] = useState("");
-  const [revealedSession, setRevealedSession] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null);
   const [failedAnswers, setFailedAnswers] = useState<Set<string>>(() => new Set());
@@ -112,21 +120,19 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
   const composer = useRef<HTMLFormElement>(null);
   const grabberStart = useRef<{ pointerId: number; y: number } | null>(null);
   const grabberDistance = useRef(0);
-  const rowSwipe = useRef<{ x: number; y: number } | null>(null);
-  const suppressRowClick = useRef(false);
   const sessionMutation = useRef(0);
   const historyRequest = useRef(0);
   const messageList = useRef<HTMLDivElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const followLatest = useRef(true);
-  const requestOptions = useRef({ sessionId, provider, modelId, userId, activityId });
-  requestOptions.current = { sessionId, provider, modelId, userId, activityId };
+  const requestOptions = useRef({ sessionId, provider, modelId, userId, context });
+  requestOptions.current = { sessionId, provider, modelId, userId, context };
   const [transport] = useState(() => new DefaultChatTransport<CoachMessage>({
     api: "/api/chat",
     prepareSendMessagesRequest: ({ messages: outgoingMessages, trigger, messageId }) => ({
       body: {
         ...(requestOptions.current.sessionId ? { sessionId: requestOptions.current.sessionId } : {}),
-        ...(requestOptions.current.activityId ? { activityId: requestOptions.current.activityId } : {}),
+        context: requestOptions.current.context,
         provider: requestOptions.current.provider,
         modelId: requestOptions.current.modelId,
         dataPreferences: readAIDataPreferences(requestOptions.current.userId),
@@ -146,6 +152,7 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
     onFinish: ({ message, isAbort, isDisconnect, isError }) => {
       const pending = regeneration.current;
       const completed = !isAbort && !isDisconnect && !isError;
+      if (completed) setRetry(undefined);
       setFailedAnswers((current) => {
         const next = new Set(current);
         if (!pending && !completed) next.add(message.id);
@@ -194,28 +201,34 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
         const saved = data.sessions ?? [];
         setSessions(saved);
         const selected = initialSessionId ? saved.find((item) => item.sessionId === initialSessionId)
-          : initialActivityId ? undefined : saved.find((item) => !item.archived);
+          : initialContext || initialDraft ? undefined : saved.find((item) => !item.archived);
         setSessionId(selected?.sessionId ?? null);
         setMessages([]);
         if (!selected) {
           if (initialSessionId) setError("Nie można odnaleźć tej rozmowy.");
-          else if (initialActivityId) setDraft("Przeanalizuj dogłębnie ten trening.");
           return;
         }
         const historyResponse = await fetch(`/api/chat?sessionId=${encodeURIComponent(selected.sessionId)}`, {
           cache: "no-store", signal: controller.signal,
         });
         if (!historyResponse.ok) throw new Error("history_unavailable");
-        const history = await historyResponse.json() as { messages?: ChatMessage[] };
-        if (request === historyRequest.current) setMessages(toUIMessages(history.messages ?? []));
+        const history = await historyResponse.json() as { messages?: ChatMessage[]; context?: ChatContextView };
+        if (request === historyRequest.current) {
+          setContext(history.context);
+          if (history.context?.kind === "activity" && !history.messages?.length) setDraft(entryPrompts.workout);
+          setMessages(toUIMessages(history.messages ?? []));
+        }
       } catch {
-        if (!controller.signal.aborted && request === historyRequest.current) setError("Nie można wczytać historii rozmów.");
+        if (!controller.signal.aborted && request === historyRequest.current) {
+          setError("Nie można wczytać historii rozmów.");
+          setRetry({ kind: "history" });
+        }
       } finally {
         if (!controller.signal.aborted && request === historyRequest.current) setLoading(false);
       }
     })();
     return () => controller.abort();
-  }, [initialSessionId, initialActivityId, setMessages]);
+  }, [initialSessionId, initialContext, initialDraft, historyAttempt, setMessages]);
 
   useEffect(() => {
     const container = messageList.current;
@@ -243,10 +256,38 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
   }, [draft]);
 
   useEffect(() => {
+    const root = panel.current?.closest<HTMLElement>(".workspace");
+    const viewport = window.visualViewport;
+    if (!root || !viewport) return;
+    const narrow = window.matchMedia("(max-width: 800px)");
+    function resize() {
+      if (!root || !viewport) return;
+      const keyboard = narrow.matches && Math.abs(viewport.scale - 1) < 0.01
+        && window.innerHeight - viewport.height > 100;
+      root.toggleAttribute("data-chat-keyboard", keyboard);
+      if (keyboard) {
+        root.style.setProperty("--chat-viewport-height", `${viewport.height}px`);
+        root.style.setProperty("--chat-viewport-top", `${viewport.offsetTop}px`);
+      }
+    }
+    viewport.addEventListener("resize", resize);
+    viewport.addEventListener("scroll", resize);
+    window.addEventListener("resize", resize);
+    resize();
+    return () => {
+      viewport.removeEventListener("resize", resize);
+      viewport.removeEventListener("scroll", resize);
+      window.removeEventListener("resize", resize);
+      root.removeAttribute("data-chat-keyboard");
+      root.style.removeProperty("--chat-viewport-height");
+      root.style.removeProperty("--chat-viewport-top");
+    };
+  }, []);
+
+  useEffect(() => {
     const form = composer.current;
     if (!form) return;
     const observer = new ResizeObserver(() => {
-      panel.current?.style.setProperty("--composer-height", `${form.offsetHeight}px`);
       const container = messageList.current;
       if (container && followLatest.current) container.scrollTop = container.scrollHeight;
     });
@@ -262,25 +303,32 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
     try {
       const response = await fetch(`/api/chat?sessionId=${encodeURIComponent(nextSessionId)}`, { cache: "no-store" });
       if (!response.ok) throw new Error("history_unavailable");
-      const data = await response.json() as { messages?: ChatMessage[] };
+      const data = await response.json() as { messages?: ChatMessage[]; context?: ChatContextView };
       if (request !== historyRequest.current) return;
       followLatest.current = true;
-      setActivityId(null);
+      setContext(data.context);
+      setDraft("");
+      setRetry(undefined);
+      setAway(false);
       setSessionId(nextSessionId);
       setMessages(toUIMessages(data.messages ?? []));
     } catch {
-      if (request === historyRequest.current) setError("Nie można wczytać tej rozmowy.");
+      if (request === historyRequest.current) {
+        setError("Nie można wczytać tej rozmowy.");
+        setRetry({ kind: "history", id: nextSessionId });
+      }
     } finally {
       if (request === historyRequest.current) setLoading(false);
     }
   }
 
-  async function sendMessage(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const content = draft.trim();
+  async function submitContent(content: string) {
     if (!content || busy || providers.length === 0) return;
     setDraft("");
     setError("");
+    setRetry({ kind: "send", content });
+    setAway(false);
+    clearError();
     lastChatError.current = null;
     setPreparing(true);
     followLatest.current = true;
@@ -289,7 +337,7 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
       if (!activeSessionId) {
         const response = await fetch("/api/chat/sessions", {
           method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ title: content.slice(0, 120) }),
+          body: JSON.stringify({ title: content.slice(0, 120), context }),
         });
         if (!response.ok) throw new Error("chat_session_create_failed");
         const created = await response.json() as ChatSession;
@@ -297,6 +345,7 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
         setSessionId(created.sessionId);
         setSessions((current) => [created, ...current.filter((saved) => saved.sessionId !== created.sessionId)]);
       }
+
       requestOptions.current = { ...requestOptions.current, sessionId: activeSessionId, provider, modelId };
       setPreparing(false);
       await sendChatMessage({ text: content });
@@ -308,8 +357,13 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
     }
   }
 
+  function sendMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void submitContent(draft.trim());
+  }
+
   const lastMessage = messages.at(-1);
-  const hasActiveAssistant = !preparing && sending && lastMessage?.role === "assistant";
+  const hasActiveAssistant = status === "streaming" && lastMessage?.role === "assistant";
 
   async function copyAnswer(messageId: string, text: string) {
     try {
@@ -324,7 +378,7 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
   }
 
   async function regenerateAnswer(messageId: string) {
-    if (busy || !sessionId || regeneration.current) return;
+    if (busy || !sessionId || regeneration.current || !providers.length) return;
     const index = messages.findIndex((message) => message.id === messageId && message.role === "assistant");
     const prompt = messages.slice(0, index).findLast((message) => message.role === "user");
     if (index < 0 || !prompt) {
@@ -332,6 +386,7 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
       return;
     }
     const snapshot = [...messages];
+    setRetry({ kind: "regenerate", id: messageId });
     regeneration.current = { messageId, snapshot };
     requestOptions.current = { ...requestOptions.current, sessionId, provider, modelId };
     setError("");
@@ -351,21 +406,21 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
     setDrawer(nextDrawer);
     setArchiveError("");
     setHistoryNotice("");
-    setRevealedSession(null);
     drawerDialog.current?.style.setProperty("--sheet-offset", "0px");
     drawerDialog.current?.showModal();
   }
 
   function startNewConversation() {
-    if (busy || providers.length === 0) return;
-    setActivityId(null);
+    if (busy) return;
+    setContext(undefined);
+    setRetry(undefined);
+    setAway(false);
     setSessionId(null);
     setMessages([]);
     setError("");
     setDraft("");
     followLatest.current = true;
     drawerDialog.current?.close();
-    textarea.current?.focus();
   }
 
   async function changeArchived(saved: ChatSession) {
@@ -385,11 +440,13 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
       setSessions((current) => current.map((item) => item.sessionId === saved.sessionId ? { ...item, archived } : item));
       if (archived && sessionId === saved.sessionId) {
         setSessionId(null);
+        setContext(undefined);
+        setRetry(undefined);
+        setError("");
         setMessages([]);
         setDraft("");
         followLatest.current = true;
       }
-      setRevealedSession(null);
       setHistoryNotice(archived ? "Rozmowa przeniesiona do archiwum." : "Rozmowa przywrócona.");
     } catch {
       setArchiveError("Nie udało się zapisać zmiany. Spróbuj ponownie.");
@@ -399,19 +456,48 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
   }
 
   const modelName = chatModels[provider].find((model) => model.id === modelId)?.name ?? "Wybierz model";
+  const activeSession = sessions.find((saved) => saved.sessionId === sessionId);
+  const contextDate = context?.kind === "activity" ? context.startedAt : context?.date;
+  const contextLink = context?.kind === "activity"
+    ? context.provider ? activityHref({ id: context.id, provider: context.provider }) : `/activities/${encodeURIComponent(context.id)}`
+    : "/#recovery";
+  const suggestions = context?.kind === "activity" ? [
+    ["Oceń dryf tętna i splity", entryPrompts.drift],
+    ["Porównaj z ostatnimi 14 dniami", "Porównaj ten trening z podobnymi jednostkami z ostatnich 14 dni."],
+    ["Co zaplanować na jutro?", entryPrompts.next],
+  ] : [
+    ["Oceń regenerację", entryPrompts.recovery],
+    ["Podsumuj ostatnie 14 dni", "Co wynika z moich treningów z ostatnich 14 dni?"],
+    ["Co zaplanować na jutro?", "Co zaplanować na jutro, biorąc pod uwagę ostatnie treningi i regenerację?"],
+  ];
   const visibleSessions = sessions.filter((saved) => Boolean(saved.archived) === (historyView === "archived"));
 
   return (
     <section ref={panel} className={styles.panel} aria-label="Rozmowa z trenerem AI">
       <header className={styles.pageHeader}>
-        <h1 className="sr-only">Odprawa</h1>
-        <button className={styles.iconButton} type="button" aria-label="Historia rozmów" title="Historia rozmów"
-          aria-haspopup="dialog" onClick={() => openDrawer("history")}><History size={19} strokeWidth={1.6} /></button>
-        <button className={styles.modelPill} type="button" aria-label={`Wybierz model: ${modelName}`} title={modelName}
-          aria-haspopup="dialog" onClick={() => openDrawer("settings")}><span>{modelName}</span><ChevronDown size={12} /></button>
-        <button className={styles.iconButton} type="button" aria-label="Nowa rozmowa" title="Nowa rozmowa"
-          disabled={busy || providers.length === 0} onClick={startNewConversation}><Plus size={21} strokeWidth={1.6} /></button>
+        <h1>Odprawa</h1>
+        <button className={styles.headerControl} type="button" aria-label={`Historia rozmów: ${activeSession?.title ?? "Nowa rozmowa"}`} title={activeSession?.title}
+          aria-haspopup="dialog" onClick={() => openDrawer("history")}><History size={16} aria-hidden="true" /><span>{activeSession?.title ?? "Rozmowy"}</span></button>
+        <button className={styles.headerControl} type="button" aria-label={providers.length ? `Wybierz model: ${providerNames[provider]}, ${modelName}` : "Skonfiguruj klucz AI"}
+          aria-haspopup="dialog" onClick={() => openDrawer("settings")}>
+          <span>{providers.length ? <><small>{providerNames[provider]}</small>{modelName}</> : "Klucz AI"}</span><ChevronDown size={12} aria-hidden="true" />
+        </button>
+          <button className={styles.iconButton} type="button" aria-label="Nowa rozmowa" title="Nowa rozmowa"
+          disabled={busy} onClick={startNewConversation}><Plus size={21} strokeWidth={1.6} /></button>
       </header>
+      {context && <aside className={styles.context} aria-label="Kontekst rozmowy">
+        <div>
+          <p className={styles.kicker}>{context.kind === "activity" ? "Analiza treningu" : "Regeneracja"}</p>
+          <p className={styles.contextTitle}>{context.kind === "activity" ? context.title ?? "Trening" : "Poranny briefing"}</p>
+          <p className={styles.contextMeta}>{context.kind === "recovery" || context.provider === "garmin" ? "Garmin" : context.provider === "strava" ? "Strava" : "Źródło niedostępne"}
+            {contextDate && Number.isFinite(Date.parse(contextDate)) && <> · <time dateTime={contextDate}>{context.kind === "activity" ? activityDate.format(new Date(contextDate)) : contextDate}</time></>}
+          </p>
+        </div>
+        <div className={styles.contextActions}>
+          <Link href={contextLink}>{context.kind === "activity" ? "Raport" : "Briefing"}</Link>
+          <button type="button" disabled={busy} onClick={startNewConversation} aria-label="Odepnij kontekst i zacznij nową rozmowę">Odepnij</button>
+        </div>
+      </aside>}
       <dialog ref={drawerDialog} className={styles.drawer} aria-labelledby="chat-drawer-title"
         onKeyDown={(event) => {
           if (event.key === "Escape" && !event.defaultPrevented) {
@@ -450,7 +536,7 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
             <button type="button" aria-pressed={historyView === "active"} onClick={() => setHistoryView("active")}>Aktywne</button>
             <button type="button" aria-pressed={historyView === "archived"} onClick={() => setHistoryView("archived")}><Archive size={13} />Archiwum</button>
           </div>}
-          <div className={`${styles.sheetBody} ${styles.scrollbarNone}`}>
+          <div className={styles.sheetBody}>
             {drawer === "settings" ? providers.length > 0 ? <ModelSelector providers={providers} provider={provider}
               modelId={modelId} disabled={busy} onChange={(nextProvider, nextModel) => {
                 setProvider(nextProvider); setModelId(nextModel); saveModelPreference(nextProvider, nextModel);
@@ -461,25 +547,9 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
                 {historyNotice && <p className={styles.historyNotice} role="status">{historyNotice}</p>}
                 <div className={styles.sessionList} role="navigation" aria-label="Rozmowy">
                   {visibleSessions.map((saved) => <div key={saved.sessionId}
-                    className={`${styles.sessionRow} ${saved.sessionId === sessionId ? styles.activeSession : ""} ${revealedSession === saved.sessionId ? styles.revealedSession : ""}`}
-                    onTouchStart={(event) => {
-                      suppressRowClick.current = false;
-                      rowSwipe.current = event.touches.length === 1 && event.touches[0]
-                        ? { x: event.touches[0].clientX, y: event.touches[0].clientY } : null;
-                    }}
-                    onTouchCancel={() => { rowSwipe.current = null; }}
-                    onTouchEnd={(event) => {
-                      const touch = event.changedTouches[0];
-                      const start = rowSwipe.current;
-                      rowSwipe.current = null;
-                      if (start && touch && touch.clientX - start.x < -36 && Math.abs(touch.clientY - start.y) < 24) {
-                        suppressRowClick.current = true;
-                        setRevealedSession(saved.sessionId);
-                      }
-                    }}>
+                    className={`${styles.sessionRow} ${saved.sessionId === sessionId ? styles.activeSession : ""}`}>
                     <button className={styles.session} type="button" aria-current={saved.sessionId === sessionId ? "page" : undefined}
                       title={saved.title} disabled={busy} onClick={() => {
-                        if (suppressRowClick.current) { suppressRowClick.current = false; return; }
                         drawerDialog.current?.close();
                         void selectSession(saved.sessionId);
                       }}><MessageCircle size={16} strokeWidth={1.5} /><span>{saved.title}</span></button>
@@ -499,20 +569,20 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
       </dialog>
       {feedback && <div className={styles.feedback} role={feedback.error ? "alert" : "status"} aria-live="polite"
         data-error={feedback.error}>{feedback.text}</div>}
-      {error && <p className={styles.error} role="alert">{error}</p>}
-      {providers.length === 0 ? <div className={styles.empty}>
+      {providers.length === 0 && messages.length === 0 ? <div className={styles.empty}>
         <MessageCircle size={28} /><h2>Twój trener czeka</h2>
         <p>Dodaj klucz dostawcy w <a href="/settings#ai-keys">ustawieniach AI</a>, aby rozpocząć rozmowę.</p>
       </div> : <>
-        <div ref={messageList} className={`${styles.messages} ${styles.scrollbarNone}`} role="log"
+        <div ref={messageList} className={styles.messages} role="log"
           aria-label="Wiadomości" aria-live="polite" aria-relevant="additions text" aria-busy={loading}
           onScroll={(event) => {
             const container = event.currentTarget;
             followLatest.current = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+            setAway(!followLatest.current);
           }}>
-          {loading && <div className={styles.empty} role="status"><LoaderCircle size={22} className="pending-icon" /><p>Wczytywanie rozmowy...</p></div>}
+          {loading && <div className={styles.empty} role="status" aria-label="Wczytywanie rozmowy"><Skeleton width="w-1/2" /><Skeleton width="w-3/4" /><Skeleton width="w-2/3" /></div>}
           {!loading && messages.length === 0 && !sending && <div className={styles.empty}>
-            <MessageCircle size={28} /><h2>Jak się dziś czujesz?</h2><p>Porozmawiajmy o treningu i regeneracji.</p>
+            <p className={styles.kicker}>Trener AI</p><h2>{context ? "Zacznijmy od danych" : "O czym chcesz porozmawiać?"}</h2><p>Wybierz pytanie lub napisz własne.</p>
           </div>}
           {!loading && messages.map((message) => {
             const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("");
@@ -521,14 +591,10 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
             if (!text && !active) return null;
             return <article key={message.id} className={`${styles.message} ${message.role === "user" ? styles.user : styles.assistant}`}
               aria-label={message.role === "user" ? "Wiadomość użytkownika" : "Odpowiedź trenera"}>
+              <p className={styles.kicker}>{message.role === "user" ? "Zawodnik" : "Trener"}</p>
               {message.role === "assistant" && active && <ThinkingStepper progress={progress?.data ?? { stage: "telemetry" }}
                 complete={Boolean(text)} />}
-              {text && (message.role === "assistant" ? <div className={styles.markdown}>
-                <Markdown remarkPlugins={[remarkGfm]} components={{
-                  table: ({ children }) => <div className={`${styles.tableScroll} ${styles.scrollbarNone}`} tabIndex={0} role="region" aria-label="Tabela trenera"><table>{children}</table></div>,
-                  a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
-                }}>{text}</Markdown>
-              </div> : <p className={styles.userText}>{text}</p>)}
+              {text && (message.role === "assistant" ? <CoachMarkdown text={text} /> : <p className={styles.userText}>{text}</p>)}
               {message.role === "assistant" && text && !active && !failedAnswers.has(message.id) && (
                 <div className={styles.messageActions} role="group" aria-label="Akcje odpowiedzi">
                   <button type="button" aria-label={copiedMessageId === message.id ? "Skopiowano odpowiedź" : "Kopiuj odpowiedź"}
@@ -546,9 +612,38 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
             <ThinkingStepper progress={{ stage: "telemetry" }} />
           </article>}
         </div>
-        <form ref={composer} className={styles.composer} onSubmit={sendMessage}>
+        {away && <button type="button" className={styles.jump} onClick={() => {
+          const element = messageList.current;
+          followLatest.current = true;
+          setAway(false);
+          element?.scrollTo({ top: element.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+        }}>Do najnowszej wiadomości ↓</button>}
+        {providers.length > 0 ? <form ref={composer} className={styles.composer} onSubmit={sendMessage}>
+          {error && <div className={styles.error}>
+            <p role="alert">{error}</p>
+            {retry && <button type="button" disabled={busy} onClick={() => {
+              if (retry.kind === "regenerate") void regenerateAnswer(retry.id);
+              else if (retry.kind === "history") {
+                if (retry.id) void selectSession(retry.id);
+                else { setRetry(undefined); setError(""); setHistoryAttempt((attempt) => attempt + 1); }
+              } else {
+                setDraft(retry.content);
+                setError("");
+                setRetry(undefined);
+                textarea.current?.focus();
+              }
+            }}>{retry.kind === "send" ? "Przywróć pytanie do ponowienia" : "Ponów"}</button>}
+            <Link href="/settings#ai-keys">Ustawienia AI</Link>
+          </div>}
+          {(!draft.trim() || messages.length === 0) && !sending && <div className={styles.suggestions} aria-label="Szybkie pytania" data-swipe-ignore>
+            {suggestions.map(([label, prompt]) => <button key={label} type="button" disabled={busy} onClick={() => {
+              setDraft(prompt ?? "");
+              textarea.current?.focus();
+            }}>{label}</button>)}
+          </div>}
+          <div className={styles.inputRow}>
           <label className="sr-only" htmlFor="coach-message">Wiadomość do trenera</label>
-          <textarea ref={textarea} id="coach-message" className={styles.scrollbarNone} value={draft}
+          <textarea ref={textarea} id="coach-message" value={draft}
             onChange={(event) => setDraft(event.target.value)} placeholder="Zapytaj o trening lub regenerację..."
             maxLength={4000} rows={1} readOnly={busy} aria-disabled={busy}
             onKeyDown={(event) => {
@@ -560,7 +655,8 @@ export function ChatPanel({ providers, initialSessionId, initialActivityId, user
             disabled={busy || !draft.trim()}>
             {sending ? <LoaderCircle className="pending-icon" size={19} /> : <ArrowUp size={20} />}
           </button>
-        </form>
+          </div>
+        </form> : <p className={styles.composer}>Aby odpowiedzieć, dodaj klucz w <Link className="underline" href="/settings#ai-keys">ustawieniach AI</Link>.</p>}
       </>}
     </section>
   );

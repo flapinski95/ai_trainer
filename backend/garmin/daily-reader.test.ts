@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createDailyMetricReader } from "./daily-reader";
 import { createDailyMetricEndpoint } from "./daily-endpoint";
+import { recoverySignals } from "./readiness";
 
 test("daily metric DTO decrypts only the user's own date and excludes raw source records", async () => {
   const receivedAt = Date.now();
@@ -91,6 +92,33 @@ test("daily API distinguishes missing data and retryable read failures without l
   assert.equal((await createDailyMetricEndpoint({ ...base, read: async () => null })(request)).status, 404);
   const response = await createDailyMetricEndpoint({ ...base, read: async () => { throw new Error("private-payload"); } })(request);
   assert.equal(response.status, 503); assert.equal((await response.text()).includes("private-payload"), false);
+});
+
+test("readiness compares against the previous seven dates using only authorized readings", async () => {
+  const reads: string[] = [];
+  const route = createDailyMetricEndpoint({
+    session: async () => ({ userId: "athlete" }),
+    connection: async () => null,
+    read: async () => assert.fail("Live metrics require Health permission"),
+    readImported: async (userId, date) => {
+      assert.equal(userId, "athlete");
+      assert.ok(date);
+      reads.push(date);
+      if (date === "2026-01-03") return { date, provider: "garmin", values: { hrvLastNightAverage: 90 } };
+      if (date < "2025-12-31") return null;
+      return { date, provider: "garmin", values: { hrvLastNightAverage: 100, ...(date !== "2026-01-02" ? { restingHeartRate: 50 } : {}) } };
+    },
+  });
+  const response = await route(new Request("http://localhost/api/health/daily?date=2026-01-03&comparison=1"));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(reads.sort(), ["2025-12-27", "2025-12-28", "2025-12-29", "2025-12-30", "2025-12-31", "2026-01-01", "2026-01-02", "2026-01-03"]);
+  const body = await response.json();
+  assert.deepEqual(body, { baseline: { hrv: 100, rhr: null } });
+  assert.deepEqual(recoverySignals({ bodyBattery: 54, hrvLastNightAverage: 90, restingHeartRate: 60 }, body.baseline),
+    { lowBattery: true, lowHrv: true, highRhr: false });
+  assert.deepEqual(recoverySignals({ bodyBattery: 55, hrvLastNightAverage: 91, restingHeartRate: 55 }, { hrv: 100, rhr: 50 }),
+    { lowBattery: false, lowHrv: false, highRhr: true });
 });
 
 test("import-only health access excludes PUSH values after Health permission is absent", async () => {

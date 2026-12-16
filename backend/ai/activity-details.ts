@@ -7,7 +7,7 @@ import { z } from "zod";
 import { authSettings } from "../../lib/server-config";
 import { createArtifactStore } from "../garmin/artifacts";
 import { createEnvelopeEncryption } from "../garmin/encryption";
-import { fetchStravaActivityDetail, type ActivityStreams, type ActivityStreamKey } from "../strava/detail";
+import { activityStreamKeys, activityStreamsSchema, fetchStravaActivityDetail, type ActivityStreams, type ActivityStreamKey } from "../strava/detail";
 
 export const activityDetailsInputSchema = z.object({
   activityId: z.string(),
@@ -43,17 +43,25 @@ function streamResult(streams: ActivityStreams, key: ActivityStreamKey, multipli
   };
 }
 
-export async function requestActivityDetails(
+export type ActivityTelemetry = {
+  data: DataRecord;
+  provider: "strava" | "garmin";
+  running: boolean;
+  cadenceMultiplier: number;
+  streams: ActivityStreams;
+};
+
+type TelemetryLoadResult = { status: "ok"; telemetry: ActivityTelemetry } | { status: "activity_not_found" | "unavailable" };
+
+export async function loadActivityTelemetry(
   userId: string,
-  focusedActivityId: string,
-  input: z.infer<typeof activityDetailsInputSchema>,
-  signal: AbortSignal,
-) {
-  if (input.activityId !== focusedActivityId || !/^[A-Za-z0-9_-]{1,64}$/.test(input.activityId))
-    return { status: "activity_not_found" as const };
+  activityId: string,
+  options: { signal: AbortSignal; requireDetail: boolean; requirePersistence: boolean; includeAltitude?: boolean; provider?: "strava" | "garmin" },
+): Promise<TelemetryLoadResult> {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(activityId)) return { status: "activity_not_found" };
   const settings = authSettings();
-  if (!settings) return { status: "unavailable" as const };
-  const abortSignal = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+  if (!settings) return { status: "unavailable" };
+  const abortSignal = options.signal;
   const client = new DynamoDBClient({ region: settings.AWS_REGION, maxAttempts: 1,
     requestHandler: { connectionTimeout: 1000, requestTimeout: 3000 } });
   const PK = `USER#${userId}`;
@@ -65,99 +73,134 @@ export async function requestActivityDetails(
     }), { abortSignal });
     return result.Items?.[0];
   };
-  try {
-    const [strava, garmin] = await Promise.all([
-      read(`ACTIVITY#STRAVA#${input.activityId}`), read(`ACTIVITY#GARMIN#${input.activityId}`),
-    ]);
-    const stored = [strava, garmin].find((item) => item?.entityType?.S === "WORKOUT" && item.status?.S === "ACTIVE");
-    if (!stored) return { status: "activity_not_found" as const };
-    let data = unmarshall(stored);
-    const provider = data.provider === "strava" ? "strava" : "garmin";
-    const running = typeof data.sport_type === "string" && /run|jog|trail/i.test(data.sport_type);
-    const keys: Record<Exclude<RequestedField, "segment_efforts">, ActivityStreamKey> = {
-      cadence_detail: "cadence", hr_stream: "heartrate", power_stream: "watts",
-    };
-    let streams: ActivityStreams = {};
-    if (provider === "strava") {
-      const detail = await fetchStravaActivityDetail(userId, input.activityId, settings, abortSignal, {
-        streamKeys: input.requestedFields.flatMap((field) => field === "segment_efforts" ? [] : [keys[field]]),
-        requirePersistence: true,
-      });
-      if (!detail) return { status: "unavailable" as const };
-      data = { ...data, ...detail };
-      streams = detail.telemetry_streams ?? {};
+  const [strava, garmin] = await Promise.all([
+    options.provider === "garmin" ? undefined : read(`ACTIVITY#STRAVA#${activityId}`),
+    options.provider === "strava" ? undefined : read(`ACTIVITY#GARMIN#${activityId}`),
+  ]);
+  const stored = [strava, garmin].find((item) => item?.entityType?.S === "WORKOUT" && item.status?.S === "ACTIVE");
+  if (!stored) return { status: "activity_not_found" };
+  let data: DataRecord = unmarshall(stored);
+  const provider = data.provider === "strava" ? "strava" : "garmin";
+  const running = typeof data.sport_type === "string" && /run|jog|trail/i.test(data.sport_type);
+  let streams: ActivityStreams = {};
+  if (provider === "strava") {
+    const cachedItem = record(await read(`TELEMETRY#STRAVA#${activityId}`).then((item) => item ? unmarshall(item) : {}));
+    const cachedKeys = new Set(Array.isArray(cachedItem.streamKeys) ? cachedItem.streamKeys.filter((key): key is string => typeof key === "string") : []);
+    const requestedKeys: ActivityStreamKey[] = [...activityStreamKeys, ...(options.includeAltitude || cachedKeys.has("altitude") ? ["altitude" as const] : [])];
+    const expectedKeys = requestedKeys.filter((key) => key !== "watts" || data.device_watts === true);
+    const cached = activityStreamsSchema.safeParse(cachedItem.streams);
+    const detailed = data.detailLevel === "DETAIL" && Array.isArray(data.segment_efforts);
+    if (cached.success && cached.data.time && expectedKeys.every((key) => cachedKeys.has(key)) && (detailed || !options.requireDetail)) {
+      streams = cached.data;
     } else {
-      const kms = new KMSClient({ region: settings.AWS_REGION, maxAttempts: 1 });
-      const artifacts = createArtifactStore({
-        get: (command) => client.send(command, { abortSignal }),
-        query: (command) => client.send(command, { abortSignal }),
-        transact: (command) => client.send(command, { abortSignal }),
-      }, settings.DYNAMODB_TABLE_NAME);
-      const encryption = createEnvelopeEncryption({
-        generate: (command) => kms.send(command, { abortSignal }),
-        decrypt: (command) => kms.send(command, { abortSignal }),
-      }, settings.DYNAMODB_KMS_KEY_ARN);
-      const decryptArtifact = async (SK: string, context: Record<string, string>) => {
-        const manifest = await read(SK);
-        if (!manifest?.revision?.S || !manifest.partCount?.N) return undefined;
-        return encryption.decrypt(await artifacts.read(PK, SK, manifest.revision.S, Number(manifest.partCount.N)), context);
-      };
-      let telemetry: DataRecord = {};
-      const context = { userId, provider: "garmin", purpose: "workout-telemetry", activityId: input.activityId };
-      const descriptor = z.object({
-        version: z.literal(1), encoding: z.literal("json-utf8-base64"), segmentPrefix: z.string(),
-        segmentCount: z.number().int().min(1).max(64), hash: z.string(),
-      }).safeParse(await decryptArtifact(`TELEMETRY#GARMIN#${input.activityId}`, context));
-      if (descriptor.success && descriptor.data.segmentPrefix.startsWith(`TELEMETRY#GARMIN#${input.activityId}#VERSION#`)) {
-        const buffers: Buffer[] = [];
-        for (let index = 0; index < descriptor.data.segmentCount; index += 1) {
-          abortSignal.throwIfAborted();
-          const part = z.object({ data: z.string() }).parse(await decryptArtifact(`${descriptor.data.segmentPrefix}${String(index).padStart(5, "0")}`, context));
-          buffers.push(Buffer.from(part.data, "base64"));
-        }
-        const bytes = Buffer.concat(buffers);
-        if (createHash("sha256").update(bytes).digest("hex") !== descriptor.data.hash) throw new Error("telemetry_integrity_failed");
-        telemetry = record(JSON.parse(bytes.toString("utf8")) as unknown);
-      } else {
-        const connection = await read("CONNECTION#GARMIN");
-        if (connection?.status?.S === "ACTIVE" && connection.scopes?.SS?.includes("ACTIVITY_EXPORT")) {
-          const candidates = await client.send(new QueryCommand({ TableName: settings.DYNAMODB_TABLE_NAME,
-            KeyConditionExpression: "PK = :user AND begins_with(SK, :prefix)",
-            ExpressionAttributeValues: marshall({ ":user": PK, ":prefix": "GARMIN_ACTIVITY#GARMIN#activityDetails#" }),
-            ConsistentRead: true, Limit: 20,
-          }), { abortSignal });
-          for (const candidate of candidates.Items ?? []) {
-            if (!candidate.SK?.S || candidate.entityType?.S !== "GARMIN_ACTIVITY_DATA") continue;
-            const value = record(await decryptArtifact(candidate.SK.S, { userId, provider: "garmin", purpose: "activity" }));
-            if (String(value.activityId ?? value.summaryId) === input.activityId) { telemetry = value; break; }
-          }
-        }
+      const detail = await fetchStravaActivityDetail(userId, activityId, settings, abortSignal, {
+        streamKeys: requestedKeys, requirePersistence: options.requirePersistence,
+      });
+      if (!detail) return { status: "unavailable" };
+      data = { ...data, ...Object.fromEntries(Object.entries(detail).filter(([, value]) => value !== undefined)) };
+      streams = detail.telemetry_streams ?? {};
+    }
+  } else {
+    const kms = new KMSClient({ region: settings.AWS_REGION, maxAttempts: 1 });
+    const artifacts = createArtifactStore({
+      get: (command) => client.send(command, { abortSignal }),
+      query: (command) => client.send(command, { abortSignal }),
+      transact: (command) => client.send(command, { abortSignal }),
+    }, settings.DYNAMODB_TABLE_NAME);
+    const encryption = createEnvelopeEncryption({
+      generate: (command) => kms.send(command, { abortSignal }),
+      decrypt: (command) => kms.send(command, { abortSignal }),
+    }, settings.DYNAMODB_KMS_KEY_ARN);
+    const decryptArtifact = async (SK: string, context: Record<string, string>) => {
+      const manifest = await read(SK);
+      if (!manifest?.revision?.S || !manifest.partCount?.N) return undefined;
+      return encryption.decrypt(await artifacts.read(PK, SK, manifest.revision.S, Number(manifest.partCount.N)), context);
+    };
+    let telemetry: DataRecord = {};
+    const context = { userId, provider: "garmin", purpose: "workout-telemetry", activityId };
+    const descriptor = z.object({
+      version: z.literal(1), encoding: z.literal("json-utf8-base64"), segmentPrefix: z.string(),
+      segmentCount: z.number().int().min(1).max(64), hash: z.string(),
+    }).safeParse(await decryptArtifact(`TELEMETRY#GARMIN#${activityId}`, context));
+    if (descriptor.success && descriptor.data.segmentPrefix.startsWith(`TELEMETRY#GARMIN#${activityId}#VERSION#`)) {
+      const buffers: Buffer[] = [];
+      for (let index = 0; index < descriptor.data.segmentCount; index += 1) {
+        abortSignal.throwIfAborted();
+        const part = z.object({ data: z.string() }).parse(await decryptArtifact(`${descriptor.data.segmentPrefix}${String(index).padStart(5, "0")}`, context));
+        buffers.push(Buffer.from(part.data, "base64"));
       }
-      const samples = telemetry.records ?? telemetry.samples;
-      if (Array.isArray(samples)) {
-        const rows = samples.map(record);
-        const fit = telemetry.format === "garmin-fit-v1";
-        const session = record(telemetry.session ?? telemetry.summary);
-        const cadence = fit ? session.avgCadence : running ? session.averageRunCadenceInStepsPerMinute : session.averageBikeCadenceInRoundsPerMinute;
-        if (typeof cadence === "number" && Number.isFinite(cadence) && cadence >= 0)
-          data.average_cadence = cadence * (fit && running ? 2 : 1);
-        const time = rows.map((row) => typeof row.timestamp === "string" ? Date.parse(row.timestamp) / 1000 : row.startTimeInSeconds);
-        const start = Date.parse(String(data.start_date)) / 1000;
-        if (time.every((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= start))
-          streams.time = { data: time.map((value) => value - start), series_type: "time" };
-        for (const [key, names] of Object.entries({ heartrate: ["heartRate", "heartRateInBeatsPerMinute"],
-          cadence: fit ? ["cadence"] : running ? ["runCadenceInStepsPerMinute"] : ["bikeCadenceInRPM"], watts: ["power", "powerInWatts"] })) {
-          const values = rows.map((row) => names.map((name) => row[name]).find((value) => typeof value === "number"));
-          if (values.some((value) => typeof value === "number" && Number.isFinite(value) && value >= 0))
-            streams[key as ActivityStreamKey] = {
-              data: values.map((value) => typeof value === "number" && Number.isFinite(value) && value >= 0
-                ? value * (key === "cadence" && fit && running ? 2 : 1) : null),
-              series_type: "time",
-            };
+      const bytes = Buffer.concat(buffers);
+      if (createHash("sha256").update(bytes).digest("hex") !== descriptor.data.hash) throw new Error("telemetry_integrity_failed");
+      telemetry = record(JSON.parse(bytes.toString("utf8")) as unknown);
+    } else {
+      const connection = await read("CONNECTION#GARMIN");
+      if (connection?.status?.S === "ACTIVE" && connection.scopes?.SS?.includes("ACTIVITY_EXPORT")) {
+        const candidates = await client.send(new QueryCommand({ TableName: settings.DYNAMODB_TABLE_NAME,
+          KeyConditionExpression: "PK = :user AND begins_with(SK, :prefix)",
+          ExpressionAttributeValues: marshall({ ":user": PK, ":prefix": "GARMIN_ACTIVITY#GARMIN#activityDetails#" }),
+          ConsistentRead: true, Limit: 20,
+        }), { abortSignal });
+        for (const candidate of candidates.Items ?? []) {
+          if (!candidate.SK?.S || candidate.entityType?.S !== "GARMIN_ACTIVITY_DATA") continue;
+          const value = record(await decryptArtifact(candidate.SK.S, { userId, provider: "garmin", purpose: "activity" }));
+          if (String(value.activityId ?? value.summaryId) === activityId) { telemetry = value; break; }
         }
       }
     }
-    const cadenceMultiplier = running && provider === "strava" ? 2 : 1;
+    const samples = telemetry.records ?? telemetry.samples;
+    if (Array.isArray(samples)) {
+      const rows = samples.map(record);
+      const fit = telemetry.format === "garmin-fit-v1";
+      const session = record(telemetry.session ?? telemetry.summary);
+      const cadence = fit ? session.avgCadence : running ? session.averageRunCadenceInStepsPerMinute : session.averageBikeCadenceInRoundsPerMinute;
+      if (typeof cadence === "number" && Number.isFinite(cadence) && cadence >= 0)
+        data.average_cadence = cadence * (fit && running ? 2 : 1);
+      const time = rows.map((row) => typeof row.timestamp === "string" ? Date.parse(row.timestamp) / 1000 : row.startTimeInSeconds);
+      const start = Date.parse(String(data.start_date)) / 1000;
+      if (time.every((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= start))
+        streams.time = { data: time.map((value) => value - start), series_type: "time" };
+      for (const [key, names] of Object.entries({ heartrate: ["heartRate", "heartRateInBeatsPerMinute"],
+        cadence: fit ? ["cadence"] : running ? ["runCadenceInStepsPerMinute"] : ["bikeCadenceInRPM"], watts: ["power", "powerInWatts"],
+        velocity_smooth: ["enhancedSpeed", "speed", "speedMetersPerSecond"], distance: ["distance", "totalDistanceInMeters"] })) {
+        const values = rows.map((row) => names.map((name) => row[name]).find((value) => typeof value === "number"));
+        if (values.some((value) => typeof value === "number" && Number.isFinite(value) && value >= 0))
+          streams[key as ActivityStreamKey] = {
+            data: values.map((value) => typeof value === "number" && Number.isFinite(value) && value >= 0
+              ? value * (key === "cadence" && fit && running ? 2 : 1) : null),
+            series_type: "time",
+          };
+      }
+      if (options.includeAltitude) {
+        const altitude = rows.map((row) => row.enhancedAltitude ?? row.altitude ?? row.elevationInMeters);
+        if (altitude.some((value) => typeof value === "number" && Number.isFinite(value)))
+          streams.altitude = { data: altitude.map((value) => typeof value === "number" && Number.isFinite(value) ? value : null), series_type: "time" };
+      }
+    }
+  }
+  return { status: "ok", telemetry: { data, provider, running, cadenceMultiplier: running && provider === "strava" ? 2 : 1, streams } };
+}
+
+export async function requestActivityDetails(
+  userId: string,
+  focusedActivityId: string,
+  input: z.infer<typeof activityDetailsInputSchema>,
+  signal: AbortSignal,
+  providerHint?: "strava" | "garmin",
+) {
+  if (input.activityId !== focusedActivityId || !/^[A-Za-z0-9_-]{1,64}$/.test(input.activityId))
+    return { status: "activity_not_found" as const };
+  const settings = authSettings();
+  if (!settings) return { status: "unavailable" as const };
+  const abortSignal = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+  const client = new DynamoDBClient({ region: settings.AWS_REGION, maxAttempts: 1,
+    requestHandler: { connectionTimeout: 1000, requestTimeout: 3000 } });
+  const PK = `USER#${userId}`;
+  try {
+    const loaded = await loadActivityTelemetry(userId, input.activityId, {
+      signal: abortSignal, requireDetail: input.requestedFields.includes("segment_efforts"), requirePersistence: true, provider: providerHint,
+    });
+    if (loaded.status !== "ok") return { status: loaded.status };
+    const { data, provider, running, cadenceMultiplier, streams } = loaded.telemetry;
     const telemetry: Partial<Record<RequestedField, unknown>> = {};
     const unavailableFields: RequestedField[] = [];
     for (const field of new Set(input.requestedFields)) {

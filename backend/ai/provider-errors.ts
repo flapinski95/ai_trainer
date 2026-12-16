@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import type { LanguageModelMiddleware } from "ai";
 import type { AIProvider } from "./credentials";
 import { googleFallbackModel } from "./models";
 
@@ -48,31 +50,41 @@ export function providerErrorCode(error: unknown) {
 }
 
 export function isUnavailableProviderError(error: unknown) {
-  const visited = new Set<object>();
+  const { statusCode, providerStatus } = providerErrorDetails(error);
+  return statusCode === 503 || (statusCode === undefined && providerStatus === "UNAVAILABLE");
+}
 
-  function inspect(value: unknown): boolean {
-    if (typeof value !== "object" || value === null || visited.has(value))
-      return false;
-    visited.add(value);
-    const record = value as Record<string, unknown>;
-    const data = record.data as Record<string, unknown> | undefined;
-    const dataError = data?.error as Record<string, unknown> | undefined;
-    if (
-      record.statusCode === 503 ||
-      record.status === "UNAVAILABLE" ||
-      dataError?.status === "UNAVAILABLE"
-    )
-      return true;
-    if (
-      inspect(record.cause) ||
-      inspect(record.lastError) ||
-      inspect(record.data)
-    )
-      return true;
-    return Array.isArray(record.errors) && record.errors.some(inspect);
-  }
+function googleRetryDelay(attemptIndex: number, signal?: AbortSignal) {
+  const baseMs = attemptIndex === 0 ? 900 : attemptIndex === 1 ? 2200 : 5000;
+  const jitterMs = attemptIndex === 0 ? Math.floor(Math.random() * 400) : attemptIndex === 1 ? Math.floor(Math.random() * 600) : Math.floor(Math.random() * 1000);
+  return sleep(baseMs + jitterMs, undefined, { signal });
+}
 
-  return inspect(error);
+export function createGoogleContinuationRecovery() {
+  let retryCount = 0;
+  const retry = async (error: unknown, modelId: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    if (retryCount >= 2 || !isUnavailableProviderError(error)) return;
+    console.warn("chat_google_continuation_retry", { modelId, code: "provider_unavailable", attemptIndex: retryCount });
+    await googleRetryDelay(retryCount, signal);
+    signal?.throwIfAborted();
+    retryCount += 1;
+    return { retry: true } as const;
+  };
+  const middleware: LanguageModelMiddleware = {
+    async wrapStream({ doStream, params, model }) {
+      try {
+        return await doStream();
+      } catch (error) {
+        if (!await retry(error, model.modelId, params.abortSignal)) throw error;
+        return doStream();
+      }
+    },
+  };
+  return {
+    middleware,
+    retryStream: retry,
+  };
 }
 
 export async function runWithGoogleFallback<T>(
@@ -80,17 +92,47 @@ export async function runWithGoogleFallback<T>(
   selectedModel: string,
   run: (modelId: string) => Promise<T>,
   hasPartialOutput: () => boolean,
+  signal?: AbortSignal,
+  fallbackChain?: string[],
 ) {
-  try {
-    return await run(selectedModel);
-  } catch (error) {
-    if (
-      provider !== "google" ||
-      selectedModel === googleFallbackModel ||
-      hasPartialOutput() ||
-      (!isUnavailableProviderError(error) && !["provider_rate_limited", "provider_timeout", "chat_generation_empty"].includes(providerErrorCode(error)))
-    )
-      throw error;
-    return run(googleFallbackModel);
+  if (provider !== "google") return run(selectedModel);
+
+  const chain = [...new Set((fallbackChain && fallbackChain.length > 0 ? fallbackChain : [selectedModel, googleFallbackModel])
+    .filter((id): id is string => typeof id === "string"))];
+  let lastError: unknown;
+
+  for (let modelIndex = 0; modelIndex < chain.length; modelIndex++) {
+    const modelId = chain[modelIndex]!;
+    signal?.throwIfAborted();
+
+    for (let attemptIndex = 0; attemptIndex < 2; attemptIndex++) {
+      signal?.throwIfAborted();
+      try {
+        return await run(modelId);
+      } catch (error) {
+        signal?.throwIfAborted();
+        lastError = error;
+        if (hasPartialOutput()) throw error;
+
+        if (!isUnavailableProviderError(error)) {
+          const switchable = ["provider_rate_limited", "provider_timeout", "chat_generation_empty"].includes(providerErrorCode(error));
+          if (!switchable || modelIndex === chain.length - 1) throw error;
+          break;
+        }
+
+        if (attemptIndex < 1) {
+          console.warn("chat_google_model_retry", { modelId, code: "provider_unavailable", attemptIndex });
+          await googleRetryDelay(attemptIndex, signal);
+          signal?.throwIfAborted();
+        }
+      }
+    }
+
+    if (hasPartialOutput()) throw lastError;
+    if (modelIndex < chain.length - 1) {
+      console.warn("chat_google_model_fallback", { fromModel: chain[modelIndex]!, toModel: chain[modelIndex + 1]! });
+    }
   }
+
+  throw lastError ?? new Error("provider_unavailable");
 }

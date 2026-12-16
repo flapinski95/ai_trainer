@@ -1,11 +1,120 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { simulateReadableStream, stepCountIs, streamText, tool, wrapLanguageModel } from "ai";
+import { MockLanguageModelV4 } from "ai/test";
+import { z } from "zod";
 import {
+  createGoogleContinuationRecovery,
   isUnavailableProviderError,
   providerErrorCode,
   providerErrorDetails,
   runWithGoogleFallback,
 } from "./provider-errors";
+
+async function verifyContinuationRecovery(failureMode: "startup" | "stream") {
+  let requests = 0;
+  let computations = 0;
+  let currentStep = 0;
+  const unavailable = Object.assign(new Error("Unavailable"), { statusCode: 503 });
+  const usage = {
+    inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: 10, text: 10, reasoning: undefined },
+  };
+  const model = new MockLanguageModelV4({
+    doStream: async ({ prompt }) => {
+      requests += 1;
+      if (requests === 1) return { stream: simulateReadableStream({ chunks: [
+        { type: "tool-call", toolCallId: "calculation", toolName: "runPython", input: "{}" },
+        { type: "finish", usage, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ] }) };
+      const result = prompt.flatMap((message) => message.role === "tool" ? message.content : [])
+        .find((part) => part.type === "tool-result" && part.toolCallId === "calculation");
+      assert.ok(result?.type === "tool-result");
+      assert.deepEqual(result.output, { type: "json", value: { averageHr: 145 } });
+      if (requests === 2) {
+        if (failureMode === "startup") throw unavailable;
+        return { stream: simulateReadableStream({ chunks: [
+          { type: "reasoning-start", id: "thought" },
+          { type: "reasoning-delta", id: "thought", delta: "Reviewing the result" },
+          { type: "error", error: unavailable },
+        ] }) };
+      }
+      return { stream: simulateReadableStream({ chunks: [
+        { type: "text-start", id: "answer" },
+        { type: "text-delta", id: "answer", delta: "145 bpm" },
+        { type: "text-end", id: "answer" },
+        { type: "finish", usage, finishReason: { unified: "stop", raw: "stop" } },
+      ] }) };
+    },
+  });
+  const recovery = createGoogleContinuationRecovery();
+  const continuation = wrapLanguageModel({ model, middleware: recovery.middleware });
+  const result = streamText({
+    model,
+    prompt: "What was my average heart rate?",
+    maxRetries: 0,
+    streamRetries: 0,
+    onStepStart: ({ stepNumber }) => { currentStep = stepNumber; },
+    onError: ({ error }) => currentStep > 0 ? recovery.retryStream(error, model.modelId) : undefined,
+    stopWhen: stepCountIs(3),
+    prepareStep: ({ stepNumber }) => stepNumber > 0 ? { model: continuation } : undefined,
+    tools: {
+      runPython: tool({
+        inputSchema: z.object({}),
+        execute: () => {
+          computations += 1;
+          return { averageHr: 145 };
+        },
+      }),
+    },
+  });
+  assert.equal(await result.text, "145 bpm");
+  assert.equal(requests, 3);
+  assert.equal(computations, 1);
+}
+
+for (const failureMode of ["startup", "stream"] as const) {
+  test(`retries a Google 503 at ${failureMode} after a tool call without recomputing its result`, () =>
+    verifyContinuationRecovery(failureMode));
+}
+
+test("a stalled Google continuation reaches the step deadline before the attempt deadline", async () => {
+  const usage = {
+    inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: 10, text: 10, reasoning: undefined },
+  };
+  let continuationStarted = false;
+  const model = new MockLanguageModelV4({
+    doStream: async ({ prompt, abortSignal }) => {
+      if (prompt.some((message) => message.role === "tool")) {
+        continuationStarted = true;
+        assert.ok(abortSignal);
+        abortSignal.throwIfAborted();
+        return new Promise((_, reject) => {
+          abortSignal.addEventListener("abort", () => reject(abortSignal.reason), { once: true });
+        });
+      }
+      return { stream: simulateReadableStream({ chunks: [
+        { type: "tool-call", toolCallId: "calculation", toolName: "runPython", input: "{}" },
+        { type: "finish", usage, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ] }) };
+    },
+  });
+  const result = streamText({
+    model,
+    prompt: "Analyse my training",
+    maxRetries: 0,
+    timeout: { stepMs: 100, totalMs: 2000 },
+    tools: { runPython: tool({ inputSchema: z.object({}), execute: () => ({ averageHr: 145 }) }) },
+    stopWhen: stepCountIs(3),
+  });
+  let reason: string | undefined;
+  for await (const part of result.stream) {
+    if (part.type === "abort") reason = part.reason;
+  }
+  assert.equal(continuationStarted, true);
+  assert.match(reason ?? "", /Step timeout/);
+});
 
 test("extracts safe diagnostics from the final nested retry failure without exposing request details", () => {
   const error = Object.assign(new Error("secret response body"), {
@@ -55,9 +164,23 @@ test("does not classify unrelated provider failures as temporary unavailability"
     false,
   );
   assert.equal(isUnavailableProviderError(new Error("network error")), false);
+  assert.equal(isUnavailableProviderError({ lastError: { statusCode: 401 }, errors: [{ statusCode: 503 }] }), false);
 });
 
-test("retries Google 503 with Flash-Lite after the selected model is exhausted", async () => {
+test("retries a Google 503 on the selected model before falling back", async () => {
+  const attempts: string[] = [];
+  const started = Date.now();
+  const result = await runWithGoogleFallback("google", "gemini-3.8-flash", async (modelId) => {
+    attempts.push(modelId);
+    if (attempts.length === 1) throw { statusCode: 503 };
+    return "recovered";
+  }, () => false);
+  assert.equal(result, "recovered");
+  assert.deepEqual(attempts, ["gemini-3.8-flash", "gemini-3.8-flash"]);
+  assert.ok(Date.now() - started >= 950);
+});
+
+test("falls back after the selected Google model exhausts its 503 retry", async () => {
   const attempts: string[] = [];
   const result = await runWithGoogleFallback(
     "google",
@@ -72,7 +195,41 @@ test("retries Google 503 with Flash-Lite after the selected model is exhausted",
   );
 
   assert.equal(result, "fallback response");
-  assert.deepEqual(attempts, ["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+  assert.deepEqual(attempts, ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+});
+
+test("retries the fallback once and surfaces its final 503 without looping", async () => {
+  const attempts: string[] = [];
+  const failure = { statusCode: 503 };
+  await assert.rejects(runWithGoogleFallback("google", "gemini-3.8-flash", async (modelId) => {
+    attempts.push(modelId);
+    throw failure;
+  }, () => false), (error) => error === failure);
+  assert.deepEqual(attempts, [
+    "gemini-3.8-flash", "gemini-3.8-flash",
+    "gemini-3.5-flash-lite", "gemini-3.5-flash-lite",
+  ]);
+});
+
+test("cancellation during Google retry delay prevents further requests", async () => {
+  const controller = new AbortController();
+  const attempts: string[] = [];
+  const promise = runWithGoogleFallback("google", "gemini-3.8-flash", async (modelId) => {
+    attempts.push(modelId);
+    throw { statusCode: 503 };
+  }, () => false, controller.signal);
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(promise, (error) => error instanceof Error && error.name === "AbortError");
+  assert.deepEqual(attempts, ["gemini-3.8-flash"]);
+});
+
+test("does not retry or fall back on a permanent final error after an earlier 503", async () => {
+  const attempts: string[] = [];
+  await assert.rejects(runWithGoogleFallback("google", "gemini-3.8-flash", async (modelId) => {
+    attempts.push(modelId);
+    throw { lastError: { statusCode: 401 }, errors: [{ statusCode: 503 }] };
+  }, () => false));
+  assert.deepEqual(attempts, ["gemini-3.8-flash"]);
 });
 
 test("falls back from a rate-limited Google model to Flash-Lite", async () => {

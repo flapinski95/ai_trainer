@@ -93,6 +93,20 @@ Garmin imports. Each request is capped at 20 index queries, so sparse filters ca
 produce shorter or empty pages with a continuation cursor. The UI caches pages
 in a user-scoped SWR cache; responses are private and not stored in HTTP caches.
 
+Each row opens a private workout report with available summary metrics, sample
+charts and source-provided intensity zones. Missing streams are not inferred
+from summary metrics. Debrief links open the coach with the activity and provider
+in context and an editable draft; they do not send a message automatically.
+Workout and recovery context stay attached when the conversation is reopened.
+Use **Odepnij** to begin a new general conversation without altering the saved one.
+In coach replies, wide comparison tables scroll separately from the message feed.
+
+The dashboard's morning briefing uses Garmin measurements, not a composite
+readiness score. Body Battery below 55 is highlighted directly. HRV at least 10%
+below baseline or resting heart rate at least 5 bpm above baseline is flagged
+only when at least three measurements for that metric exist in the seven days
+before the displayed date. These flags do not trigger push notifications.
+
 Logged-in users can save OpenAI, Anthropic, and Google Gemini API keys from the
 **Klucze AI** section of the dashboard. Keys are encrypted with the DynamoDB KMS key
 using the internal user ID and provider as encryption context; settings only display
@@ -107,9 +121,27 @@ source, lifetime training totals, and the latest Garmin daily metrics when Healt
 Export permission is active. Provider failures return a generic message without
 exposing upstream error details.
 
+The coach prompt treats activity context and tool results as untrusted data. In workout
+chat, it requests stored segment history, prior training volume or activity details
+only when relevant. Volume history uses a single source (Strava takes precedence
+over Garmin), not a combined log. The detail tool does not expose running pace or
+speed streams: heart rate alone cannot establish cardiac drift. General chat has
+no tools by default. The coach has no web search, page fetch, or declarative chart tools.
+
 The model picker offers current text models: GPT-6 Astra, GPT-6.1 Sol, and GPT-6 Luna;
-Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable 5.1; Gemini 4 Argon, 3.8 Flash,
-3.6 Flash, and 3.5 Flash-Lite. The API accepts only model IDs in the corresponding
+Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable 5.1; Gemini 4 Carbon, Neon and
+Hydrogen, 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite. Carbon and Neon require a paid
+Google plan. The default Google model remains 3.8 Flash. A saved unavailable model
+falls back to the default model of the same provider.
+
+On Google 503 responses, each model is retried once after a short jittered delay
+before the existing fallback is attempted. Retries stop on cancellation or after
+response text has been sent; the request's overall time limit still applies.
+If a Google continuation after a tool call receives a 503 at startup or in the
+stream before answer text, one step-level retry per model attempt reuses the
+completed tool results before restarting the attempt or falling back.
+
+The API accepts only model IDs in the corresponding
 provider catalog. Catalogs should be reviewed against the providers' [OpenAI model
 list](https://developers.openai.com/api/docs/models), [Anthropic model
 overview](https://platform.claude.com/docs/en/docs/about-claude/models/overview), and
@@ -132,6 +164,46 @@ new activity events. The dashboard reads the latest 50 active workouts through G
 then projects metrics from the base table; it never fetches or decrypts Strava tokens.
 Use its refresh icon to reload after an event has been processed. Disconnected
 accounts do not display stored workouts. Automatic historical import is described below.
+
+### Python tool (local development)
+
+The selected GPT, Claude, or Gemini model can write and call `runPython` in both
+chat modes. The Next.js backend runs the code in a fresh WASI Python instance and
+returns the result to that model for its answer. No local model or Docker is needed.
+
+```bash
+npm run coach:python:setup
+npm run dev
+```
+
+The tool is enabled automatically whenever the runtime in `.coach-python/` is
+installed; set `COACH_PYTHON_SANDBOX=0` to disable it. Restart the dev server after
+setup, then ask a normal training
+question such as **„Jaki był mój typowy dystans biegu i ile łącznie przebiegłem
+w ostatnich widocznych treningach?”** The coach uses Python by default for every derived
+metric and proactively computes relevant analyses; it skips it only when quoting a
+single existing measurement or when no numbers are needed.
+The tool can only work on the data visible in the current request, not the full
+training log. Look for `chat_python_sandbox_finished` with
+`status: 'ok'` in the dev server log to confirm that Python actually ran.
+
+The tool receives the already-filtered coach context and available results from
+the current request's data tools as read-only XML and JSON. It has no database
+connection, credentials, network, or shell access. It uses the Python standard
+library (no pandas or NumPy) and caps inputs, output, memory, and runtime (10 s and
+three calls per chat request). Environments without the installed runtime (such as a
+Vercel deployment) do not expose the tool.
+
+The first run compiles the WASI runtime once and caches it in `.coach-python/`;
+later runs start in about 0.5 s. Chat requests have a 90 s budget, and the selected
+Google model keeps 25 s in reserve for the fallback. Each Google step is capped at
+30 s, including provider startup and local tool execution. `chat_model_step_started`
+and `chat_model_step_finished` show model progress. The sandbox logs its own elapsed
+time and, on a script failure, a fixed exception category without logging the script,
+traceback or athlete data.
+
+After setup, `npm run coach:python:test` runs real sandbox computations and an
+offline tool loop with a mock model and synthetic data.
 
 ## Garmin Connect
 

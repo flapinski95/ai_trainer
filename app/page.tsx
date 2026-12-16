@@ -1,8 +1,8 @@
 import { auth } from "@/auth";
-import { authStore } from "@/lib/auth-store";
 import { authSettings } from "@/lib/server-config";
 import { recentWorkouts, workoutProvider } from "@/lib/workouts";
 import type { Workout } from "@/backend/workouts/store";
+import { MetricGrid, MetricValue, type TelemetryMetric } from "@/components/telemetry-metrics";
 import { DashboardPullRefresh } from "./dashboard-pull-refresh";
 import { RecoverySummary } from "./recovery-summary";
 import { WorkoutList } from "./workout-list";
@@ -53,7 +53,7 @@ function formatPace(secondsPerKilometer: number | null) {
   const totalSeconds = Math.round(secondsPerKilometer);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
-  return `${minutes}:${String(seconds).padStart(2, "0")} min/km`;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
 function summarizeWorkouts(workouts: Workout[]) {
@@ -77,17 +77,12 @@ function summarizeWorkouts(workouts: Workout[]) {
     elevation: workouts.reduce((total, workout) => total + (workout.elevationGain ?? 0), 0),
     averageHeartRate: average(workouts, "averageHeartRate"),
     averagePower: average(cyclingWorkouts, "averagePower"),
-    averagePace: runningDistance > 0
+    averagePace: runningDistance > 0 && runningMovingTime > 0
       ? formatPace(runningMovingTime / (runningDistance / 1000))
       : null,
-    hasRunning: runningWorkouts.length > 0,
-    hasCycling: cyclingWorkouts.length > 0,
   };
 }
 
-type ConnectionSummary = Awaited<
-  ReturnType<ReturnType<typeof authStore>["connection"]>
->;
 export default async function Home({ searchParams }: {
   searchParams: Promise<{ import?: string }>;
 }) {
@@ -95,22 +90,7 @@ export default async function Home({ searchParams }: {
   const settings = authSettings();
   const configured = Boolean(settings);
   const session = configured ? await auth() : null;
-  let connection: Awaited<
-    ReturnType<ReturnType<typeof authStore>["connection"]>
-  > = null;
-  let garminConnection: ConnectionSummary = null;
   let connectionError = false;
-  if (session?.user.id) {
-    try {
-      const store = authStore();
-      [connection, garminConnection] = await Promise.all([
-        store.connection(session.user.id),
-        store.connection(session.user.id, "garmin"),
-      ]);
-    } catch {
-      connectionError = true;
-    }
-  }
   let selectedProvider: "strava" | "garmin" | null = null;
   try {
     selectedProvider = await workoutProvider();
@@ -118,7 +98,6 @@ export default async function Home({ searchParams }: {
     connectionError = true;
   }
   const connected = selectedProvider !== null;
-  const garminConnected = Boolean(garminConnection?.active);
   let workouts: Workout[] = [];
   let workoutsError = false;
   if (connected) {
@@ -167,12 +146,13 @@ export default async function Home({ searchParams }: {
   ];
   return (
     <DashboardPullRefresh>
-      <div className="dashboard-wordmark" aria-label="AI Trainer">
-        AI TRAINER<span className="brand-dot">.</span>
-      </div>
+      <header className="mb-6 pt-6 sm:pt-10">
+        <p className="mb-2 text-xs tracking-wider text-[var(--muted)] uppercase">AI Trainer · Dziennik sportowy</p>
+        <h1 className="text-4xl sm:text-6xl">Dziennik treningowy</h1>
+      </header>
           {connectionError && (
             <p className="notice" role="alert">
-              Nie mozna odczytac statusu polaczen.
+              Nie można odczytać statusu połączeń.
             </p>
           )}
           {query.import === "garmin" && (
@@ -182,90 +162,43 @@ export default async function Home({ searchParams }: {
             </p>
           )}
           <RecoverySummary
-            enabled={Boolean(session?.user.id)}
+            key={session?.user.id}
+            userId={session?.user.id}
           />
-          <section className="dashboard-overview" aria-label="Obciążenie treningowe">
-            {periods.map(({ label, summary }) => {
-              const sportMetrics: Array<{ label: string; value: string | null }> = [];
-              if (summary.hasRunning) {
-                sportMetrics.push({ label: "Śr. tempo", value: summary.averagePace });
-              }
-              if (summary.hasCycling) {
-                sportMetrics.push({
-                  label: "Śr. moc",
-                  value: summary.averagePower === null ? null : `${summary.averagePower} W`,
-                });
-              }
-              if (!sportMetrics.length) {
-                sportMetrics.push(
-                  { label: "Śr. tempo", value: null },
-                  { label: "Śr. moc", value: null },
-                );
-              }
-
-              return (
-                <article className="dashboard-period" key={label}>
-                  <h2>{label}</h2>
-                  <dl className="dashboard-stat-grid">
-                    <div>
-                      <dt>Dystans</dt>
-                      <dd>{metricNumber.format(summary.distance / 1000)} km</dd>
-                    </div>
-                    <div>
-                      <dt>Czas</dt>
-                      <dd>{`${Math.floor(summary.duration / 3600)}:${String(Math.floor(summary.duration / 60) % 60).padStart(2, "0")}`}</dd>
-                    </div>
-                    <div>
-                      <dt>Wznios</dt>
-                      <dd>{Math.round(summary.elevation)} m</dd>
-                    </div>
-                    <div>
-                      <dt>Treningi</dt>
-                      <dd>{summary.count}</dd>
-                    </div>
-                    <div>
-                      <dt>Śr. tętno</dt>
-                      <dd>{summary.averageHeartRate === null
-                        ? <span className="dashboard-stat-empty">Brak danych</span>
-                        : `${summary.averageHeartRate} bpm`}</dd>
-                    </div>
-                    {sportMetrics.map((metric) => (
-                      <div key={metric.label}>
-                        <dt>{metric.label}</dt>
-                        <dd>{metric.value ?? <span className="dashboard-stat-empty">Brak danych</span>}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                </article>
-              );
-            })}
-          </section>
-          <section className="weekly-load-chart" aria-labelledby="weekly-load-heading">
-            <div className="weekly-load-heading">
-              <div>
-                <p>OSTATNIE 7 DNI</p>
-                <h2 id="weekly-load-heading">Obciążenie tygodniowe</h2>
-              </div>
-              <strong>{metricNumber.format(weeklySummary.distance / 1000)} <span>km</span></strong>
-            </div>
-            <div
-              className="weekly-load-bars"
-              role="img"
-              aria-label={`Dzienny kilometraż z ostatnich 7 dni, łącznie ${metricNumber.format(weeklySummary.distance / 1000)} kilometrów`}
-            >
-              {dailyLoads.map(({ date, label, distance }) => (
-                <div className="weekly-load-day" key={date} title={`${label}: ${metricNumber.format(distance)} km`}>
-                  <span className="weekly-load-day-value">{distance ? metricNumber.format(distance) : ""}</span>
-                  <span className="weekly-load-track">
-                    <span
-                      className="weekly-load-bar"
-                      style={{ height: `${maxDailyDistance ? Math.max(8, distance / maxDailyDistance * 100) : 0}%` }}
-                    />
-                  </span>
-                  <span className="weekly-load-day-label">{label}</span>
+          <section className="mt-8" aria-labelledby="volume-heading">
+            <h2 id="volume-heading" className="mb-4 text-xl font-semibold">Objętość treningowa</h2>
+            {!connected || workoutsError ? <p className="text-[var(--muted)]">{workoutsError || connectionError ? "Dane treningowe są chwilowo niedostępne." : "Połącz źródło treningów, aby zobaczyć podsumowanie."}</p> :
+              <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
+                <figure className="min-w-0 border-t border-[var(--line)] pt-3">
+                  <figcaption className="flex flex-wrap items-baseline justify-between gap-2 text-sm font-semibold">
+                    Kilometraż · ostatnie 7 dni <MetricValue value={metricNumber.format(weeklySummary.distance / 1000)} unit="km" />
+                  </figcaption>
+                  <ol className="mt-3 grid grid-cols-7 gap-1.5 sm:gap-2">
+                    {dailyLoads.map(({ date, label, distance }) => <li key={date} className="grid min-w-0 grid-rows-[auto_4.5rem_auto] gap-1 text-xs tabular-nums">
+                      <span className="sr-only">{metricNumber.format(distance)} km</span>
+                      <span aria-hidden="true" className="text-[var(--muted)] [overflow-wrap:anywhere]">{metricNumber.format(distance)}</span>
+                      <span aria-hidden="true" className="flex items-end border-b border-[var(--line)]"><span className="block w-full bg-[var(--accent)]" style={{ height: `${maxDailyDistance > 0 ? distance / maxDailyDistance * 100 : 0}%`, opacity: date === todayKey ? 1 : 0.65 }} /></span>
+                      <time dateTime={date} className="text-[var(--muted)]">{label}</time>
+                    </li>)}
+                  </ol>
+                </figure>
+                <div className="grid min-w-0 gap-5 sm:grid-cols-2">
+                  {periods.map(({ label, summary }) => {
+                    const metrics: TelemetryMetric[] = [
+                      { label: "Dystans", value: metricNumber.format(summary.distance / 1000), unit: "km" },
+                      { label: "Czas", value: `${Math.floor(summary.duration / 3600)}:${String(Math.floor(summary.duration / 60) % 60).padStart(2, "0")}`, unit: "h:mm" },
+                      { label: "Treningi", value: summary.count },
+                      { label: "Przewyższenie", value: Math.round(summary.elevation), unit: "m" },
+                    ];
+                    if (summary.averageHeartRate !== null) metrics.push({ label: "Śr. tętno", value: summary.averageHeartRate, unit: "bpm" });
+                    if (summary.averagePace !== null) metrics.push({ label: "Śr. tempo", value: summary.averagePace, unit: "min/km" });
+                    if (summary.averagePower !== null) metrics.push({ label: "Śr. moc", value: summary.averagePower, unit: "W" });
+                    return <div key={label} className="min-w-0 border-t border-[var(--line)] pt-3">
+                      <h3 className="font-semibold">{label}</h3><MetricGrid metrics={metrics} columns="two" />
+                    </div>;
+                  })}
                 </div>
-              ))}
-            </div>
+              </div>}
           </section>
           <WorkoutList
             connected={connected}

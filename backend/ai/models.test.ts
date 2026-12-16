@@ -5,6 +5,7 @@ import {
   defaultChatModels,
   isChatModelForProvider,
 } from "./models";
+import { readModelPreference } from "../../app/ai-model-preferences";
 
 test("lists current text chat models for every supported AI provider", () => {
   assert.deepEqual(
@@ -17,9 +18,30 @@ test("lists current text chat models for every supported AI provider", () => {
 });
 
 test("accepts only model IDs listed for the selected provider", () => {
-  assert.equal(isChatModelForProvider("google", "gemini-4-argon"), true);
+  for (const model of ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"])
+    assert.equal(isChatModelForProvider("google", model), true);
+  assert.equal(isChatModelForProvider("google", "gemini-4-argon"), false);
   assert.equal(isChatModelForProvider("google", "gpt-6-astra"), false);
   assert.equal(isChatModelForProvider("openai", "unlisted-model"), false);
+});
+
+test("a removed saved model falls back within its provider instead of switching providers", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { localStorage: { getItem: () => JSON.stringify({ provider: "google", modelId: "gemini-4-argon" }) } },
+  });
+  try {
+    assert.deepEqual(readModelPreference(["openai", "google"]), {
+      provider: "google", modelId: defaultChatModels.google,
+    });
+    assert.deepEqual(readModelPreference(["openai"]), {
+      provider: "openai", modelId: defaultChatModels.openai,
+    });
+  } finally {
+    if (original) Object.defineProperty(globalThis, "window", original);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
 });
 
 test("defaults to the balanced model for each provider", () => {

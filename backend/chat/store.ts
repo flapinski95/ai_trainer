@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
+import { chatContextSchema, type ChatContext } from "./context";
 import {
   type AttributeValue,
   PutItemCommand,
@@ -37,7 +39,7 @@ type Dependencies = {
 
 export function createChatStore(dependencies: Dependencies, tableName: string) {
   return {
-    async createSession(userId: string, title = "Nowa rozmowa") {
+    async createSession(userId: string, title = "Nowa rozmowa", context?: ChatContext) {
       const sessionId = randomUUID();
       const now = new Date().toISOString();
       const normalizedTitle = title.trim().slice(0, 120) || "Nowa rozmowa";
@@ -53,11 +55,23 @@ export function createChatStore(dependencies: Dependencies, tableName: string) {
             createdAt: { S: now },
             updatedAt: { S: now },
             messageCount: { N: "0" },
+            ...(context ? marshall({ chatContext: context }, { removeUndefinedValues: true }) : {}),
           },
           ConditionExpression: "attribute_not_exists(PK)",
         }),
       );
       return { sessionId, title: normalizedTitle, createdAt: now, updatedAt: now };
+    },
+
+    async sessionContext(userId: string, sessionId: string) {
+      const result = await dependencies.query(new QueryCommand({
+        TableName: tableName, ConsistentRead: true, Limit: 1,
+        KeyConditionExpression: "PK = :user AND SK = :chat",
+        ExpressionAttributeValues: { ":user": { S: `USER#${userId}` }, ":chat": { S: `CHAT#${sessionId}` } },
+        ProjectionExpression: "chatContext, entityType",
+      }));
+      const item = result.Items?.[0];
+      return item?.entityType?.S === "CHAT_SESSION" ? chatContextSchema.safeParse(unmarshall(item).chatContext).data : undefined;
     },
 
     async appendMessage(

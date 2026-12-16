@@ -30,12 +30,13 @@ function blocksSwipe(target: EventTarget | null, boundary: HTMLElement): boolean
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const sectionPath = pathname === "/activities" || pathname?.startsWith("/activities/") ? "/" : pathname;
   const router = useRouter();
   const [navigating, startNavigation] = useTransition();
   const mainRef = useRef<HTMLElement>(null);
   const swipeStart = useRef<SwipeStart | null>(null);
   const swipeDirection = useRef(0);
-  const activeIndex = navigation.findIndex((item) => item.href === pathname);
+  const activeIndex = navigation.findIndex((item) => item.href === sectionPath);
 
   useEffect(() => {
     mainRef.current
@@ -101,12 +102,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="workspace-label">TWOJA PRZESTRZEN</div>
         <nav aria-label="Nawigacja">
           {navigation.map(({ href, label, icon: Icon }) => {
-            const active = pathname === href;
+            const active = sectionPath === href;
             return (
               <Link
                 className={`nav-link${active ? " active" : ""}`}
                 href={href}
-                aria-current={active ? "page" : undefined}
+                aria-current={pathname === href ? "page" : active ? "location" : undefined}
                 key={href}
               >
                 <Icon size={18} />
@@ -123,12 +124,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <main className="app-main" ref={mainRef} onTouchStartCapture={beginSwipe}
         onTouchMoveCapture={moveSwipe} onTouchEndCapture={finishSwipe}
         onTouchCancelCapture={() => { swipeStart.current = null; }}>{children}</main>
-      {activeIndex >= 0 && <div className="position-indicator" role="status" aria-live="polite" aria-atomic="true"
-        aria-label={`${navigation[activeIndex]?.label}, ekran ${activeIndex + 1} z ${navigation.length}`}>
-        {navigation.map((item, index) => <span className="position-track" key={item.href} aria-hidden="true">
-          <span className={`position-mark${index === activeIndex ? " active" : ""}`} />
-        </span>)}
-      </div>}
+      <nav className="mobile-bottom-nav" aria-label="Główna nawigacja">
+        {navigation.map(({ href, label, icon: Icon }) => {
+          const active = sectionPath === href;
+          return (
+            <Link
+              className={`mobile-nav-item${active ? " active" : ""}`}
+              href={href}
+              aria-current={pathname === href ? "page" : active ? "location" : undefined}
+              key={href}
+            >
+              <Icon size={20} strokeWidth={1.5} />
+              <span>{label}</span>
+            </Link>
+          );
+        })}
+      </nav>
     </div>
   );
 }

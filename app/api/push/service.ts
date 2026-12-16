@@ -111,16 +111,17 @@ async function sendNotification(subscription: Subscription, payload: string) {
     aud: endpoint.origin, exp: Math.floor(Date.now() / 1000) + 3600, sub: vapid.subject,
   })).toString("base64url");
   const unsigned = `${header}.${claims}`;
-  const signature = sign("sha256", Buffer.from(unsigned), { key: vapid.key, dsaEncoding: "ieee-p1363" }).toString("base64url");
+  const signatureBuffer = Buffer.from(sign("sha256", Buffer.from(unsigned), { key: vapid.key, dsaEncoding: "ieee-p1363" }));
+  const signature = signatureBuffer.toString("base64url");
   const curve = createECDH("prime256v1");
   const serverPublic = curve.generateKeys();
   const clientPublic = Buffer.from(subscription.keys.p256dh, "base64url");
   const shared = curve.computeSecret(clientPublic);
   const info = Buffer.concat([Buffer.from("WebPush: info\0"), clientPublic, serverPublic]);
-  const material = hkdfSync("sha256", shared, Buffer.from(subscription.keys.auth, "base64url"), info, 32);
+  const material = Buffer.from(hkdfSync("sha256", shared, Buffer.from(subscription.keys.auth, "base64url"), info, 32));
   const salt = randomBytes(16);
-  const contentKey = hkdfSync("sha256", material, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16);
-  const nonce = hkdfSync("sha256", material, salt, Buffer.from("Content-Encoding: nonce\0"), 12);
+  const contentKey = Buffer.from(hkdfSync("sha256", material, salt, Buffer.from("Content-Encoding: aes128gcm\0"), 16));
+  const nonce = Buffer.from(hkdfSync("sha256", material, salt, Buffer.from("Content-Encoding: nonce\0"), 12));
   const cipher = createCipheriv("aes-128-gcm", Buffer.from(contentKey), Buffer.from(nonce));
   const plaintext = Buffer.concat([Buffer.from(payload), Buffer.from([2])]);
   if (plaintext.length + 16 > 4096) throw new Error("Push payload is too large");
@@ -139,7 +140,7 @@ async function sendNotification(subscription: Subscription, payload: string) {
   return response.status;
 }
 
-async function debriefSession(userId: string, workoutId: string, title: string) {
+async function debriefSession(userId: string, workoutId: string, title: string, activityId: string, provider: "strava" | "garmin") {
   const { client, table } = database();
   const key = { PK: { S: `USER#${userId}` }, SK: { S: `PUSH_DEBRIEF#${workoutId}` } };
   const existing = await client.send(new GetItemCommand({ TableName: table, Key: key, ConsistentRead: true }));
@@ -153,6 +154,7 @@ async function debriefSession(userId: string, workoutId: string, title: string) 
         PK: key.PK, SK: { S: `CHAT#${sessionId}` }, entityType: { S: "CHAT_SESSION" },
         sessionId: { S: sessionId }, title: { S: `Odprawa: ${title}`.slice(0, 120) },
         createdAt: { S: now }, updatedAt: { S: now }, messageCount: { N: "0" },
+        ...(activityId.length <= 64 ? { chatContext: { M: { kind: { S: "activity" }, id: { S: activityId }, provider: { S: provider } } } } : {}),
       }, ConditionExpression: "attribute_not_exists(PK)" } },
     ] }));
     return sessionId;
@@ -201,7 +203,7 @@ export async function notifyWorkout(userId: string, provider: "strava" | "garmin
           await removeSubscription(userId, item.SK.S.slice(5));
           continue;
         }
-        sessionId ??= await debriefSession(userId, workoutId, workout.Item.name?.S ?? "Trening");
+        sessionId ??= await debriefSession(userId, workoutId, workout.Item.name?.S ?? "Trening", activityId, provider);
         const status = await sendNotification(subscription, JSON.stringify({
           title: "Czas na odprawe", body: "Twoj trening jest gotowy do omowienia z trenerem.",
           url: `/chat?sessionId=${sessionId}`, tag: `debrief-${sessionId}`,

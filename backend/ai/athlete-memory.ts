@@ -17,6 +17,45 @@ export const derivedMetricsSchema = z.object({
   key_segments_benchmarks: z.array(benchmarkSchema).max(5).optional(),
 });
 
+const injuryStatusSchema = z.enum(["active", "resolved", "monitoring"]);
+const injuryEntrySchema = z.object({
+  description: z.string().trim().min(1).max(300),
+  reportedAt: z.string().datetime(),
+  status: injuryStatusSchema,
+});
+
+const goalEntrySchema = z.object({
+  description: z.string().trim().min(1).max(300),
+  targetDate: z.string().date().optional(),
+  priority: z.enum(["primary", "secondary"]).optional(),
+});
+
+const equipmentEntrySchema = z.object({
+  type: z.string().trim().min(1).max(100),
+  description: z.string().trim().min(1).max(300),
+  acquiredDate: z.string().date().optional(),
+});
+
+const constraintEntrySchema = z.object({
+  description: z.string().trim().min(1).max(300),
+  affectsWeekdays: z.array(z.enum(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])).optional(),
+});
+
+const physiologicalAnchorSchema = z.object({
+  metric: z.string().trim().min(1).max(100),
+  value: z.number().optional(),
+  unit: z.string().trim().min(1).max(20).optional(),
+  source: z.enum(["inferred_from_workouts", "user_stated", "configured"]).optional(),
+});
+
+export const athleteMemoryStructuredSchema = z.object({
+  injuriesAndHealth: z.array(injuryEntrySchema).max(8).optional(),
+  goalsAndEvents: z.array(goalEntrySchema).max(8).optional(),
+  equipmentAndSetup: z.array(equipmentEntrySchema).max(8).optional(),
+  trainingConstraints: z.array(constraintEntrySchema).max(5).optional(),
+  physiologicalAnchors: z.array(physiologicalAnchorSchema).max(8).optional(),
+});
+
 export const athleteMemorySchema = z.object({
   focus_goal: z.string().trim().min(1).max(160).optional(),
   preferred_tone: z.string().trim().min(1).max(80).optional(),
@@ -25,6 +64,7 @@ export const athleteMemorySchema = z.object({
 });
 
 export type AthleteMemory = z.infer<typeof athleteMemorySchema>;
+export type AthleteMemoryStructured = z.infer<typeof athleteMemoryStructuredSchema>;
 export type DerivedMetrics = z.infer<typeof derivedMetricsSchema>;
 
 export function athleteMemoryBlock(memory: AthleteMemory): string {
@@ -97,6 +137,21 @@ export function deriveAthleteMetrics(activities: readonly MemoryActivity[], now:
 
 export function createAthleteMemoryStore(dependencies: Dependencies, tableName: string) {
   const key = (userId: string) => ({ PK: { S: `USER#${userId}` }, SK: { S: "ATHLETE_MEMORY" } });
+  const structuredKey = (userId: string) => ({ PK: { S: `USER#${userId}` }, SK: { S: "ATHLETE_MEMORY_STRUCTURED" } });
+  
+  const readStructured = async (userId: string) => {
+    const result = await dependencies.get(new GetItemCommand({
+      TableName: tableName,
+      Key: structuredKey(userId),
+      ConsistentRead: true,
+    }));
+    const raw = result.Item ? unmarshall(result.Item) : {};
+    return {
+      memory: athleteMemoryStructuredSchema.parse(raw),
+      revision: typeof raw.memoryRevision === "string" ? raw.memoryRevision : undefined,
+    };
+  };
+  
   const read = async (userId: string) => {
     const result = await dependencies.get(new GetItemCommand({ TableName: tableName, Key: key(userId), ConsistentRead: true }));
     const raw = result.Item ? unmarshall(result.Item) : {};
@@ -105,6 +160,45 @@ export function createAthleteMemoryStore(dependencies: Dependencies, tableName: 
   return {
     async get(userId: string): Promise<AthleteMemory> {
       return (await read(userId)).memory;
+    },
+    async getStructured(userId: string): Promise<AthleteMemoryStructured> {
+      return (await readStructured(userId)).memory;
+    },
+    async updateStructured(userId: string, memory: AthleteMemoryStructured) {
+      const parsed = athleteMemoryStructuredSchema.parse(memory);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const { memory: current, revision } = await readStructured(userId);
+        const updates = ["#revision = :next", "memoryUpdatedAt = :now", "entityType = :type"];
+        const names: Record<string, string> = { "#revision": "memoryRevision" };
+        const values: Record<string, AttributeValue> = {
+          ":next": { S: randomUUID() },
+          ":now": { S: new Date().toISOString() },
+          ":type": { S: "ATHLETE_MEMORY_STRUCTURED" },
+        };
+        if (revision) values[":revision"] = { S: revision };
+        
+        const categories = ["injuriesAndHealth", "goalsAndEvents", "equipmentAndSetup", "trainingConstraints", "physiologicalAnchors"] as const;
+        for (const category of categories) {
+          if (!parsed[category]?.length) continue;
+          names[`#${category}`] = category;
+          values[`:${category}`] = marshall({ value: parsed[category] }).value!;
+          updates.push(`#${category} = :${category}`);
+        }
+        
+        try {
+          await dependencies.update(new UpdateItemCommand({
+            TableName: tableName,
+            Key: structuredKey(userId),
+            UpdateExpression: `SET ${updates.join(", ")}`,
+            ConditionExpression: revision ? "#revision = :revision" : "attribute_not_exists(#revision)",
+            ExpressionAttributeNames: names,
+            ExpressionAttributeValues: values,
+          }));
+          return;
+        } catch (error) {
+          if (!(error instanceof ConditionalCheckFailedException) || attempt === 2) throw error;
+        }
+      }
     },
     async updateDerived(userId: string, metrics: DerivedMetrics) {
       await dependencies.update(new UpdateItemCommand({

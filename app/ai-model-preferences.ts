@@ -16,13 +16,12 @@ export function readModelPreference(providers: AIProvider[]) {
       provider?: AIProvider;
       modelId?: string;
     } | null;
-    if (
-      stored?.provider &&
-      stored.modelId &&
-      providers.includes(stored.provider) &&
-      isChatModelForProvider(stored.provider, stored.modelId)
-    ) {
-      return { provider: stored.provider, modelId: stored.modelId };
+    if (stored?.provider && providers.includes(stored.provider)) {
+      return {
+        provider: stored.provider,
+        modelId: stored.modelId && isChatModelForProvider(stored.provider, stored.modelId)
+          ? stored.modelId : defaultChatModels[stored.provider],
+      };
     }
   } catch {
     return fallback;

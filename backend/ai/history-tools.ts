@@ -29,7 +29,7 @@ function numeric(...values: unknown[]): number | undefined {
   return values.find((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0);
 }
 
-export function createActivityHistoryTools(userId: string, activityId: string, signal: AbortSignal) {
+export function createActivityHistoryTools(userId: string, activityId: string, signal: AbortSignal, activityProvider?: "strava" | "garmin") {
   let history: Promise<History | null> | undefined;
   const load = (): Promise<History | null> => {
     history ??= (async (): Promise<History | null> => {
@@ -49,7 +49,10 @@ export function createActivityHistoryTools(userId: string, activityId: string, s
         const data = result.Items?.[0] ? unmarshall(result.Items[0]) : null;
         return data?.entityType === "WORKOUT" && data.status === "ACTIVE" ? data : null;
       };
-      const [stravaFocus, garminFocus] = await Promise.all([readFocus("strava"), readFocus("garmin")]);
+      const [stravaFocus, garminFocus] = await Promise.all([
+        activityProvider === "garmin" ? null : readFocus("strava"),
+        activityProvider === "strava" ? null : readFocus("garmin"),
+      ]);
       const focus = stravaFocus ?? garminFocus;
       const before = typeof focus?.start_date === "string" ? Date.parse(focus.start_date) : NaN;
       if (!Number.isFinite(before)) return null;
@@ -76,7 +79,7 @@ export function createActivityHistoryTools(userId: string, activityId: string, s
       } while (cursor);
       const provider = activities.some(({ data }) => data.provider === "strava") ? "strava" : "garmin";
       return { provider, before, activities: activities.filter(({ data, timestamp }) =>
-        data.provider === provider && String(data.activityId) !== activityId && timestamp < before)
+        data.provider === provider && (data.provider !== focus?.provider || String(data.activityId) !== activityId) && timestamp < before)
         .sort((left, right) => right.timestamp - left.timestamp) };
     })().catch((error: unknown) => {
       signal.throwIfAborted();

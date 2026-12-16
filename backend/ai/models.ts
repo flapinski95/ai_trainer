@@ -42,9 +42,19 @@ export const chatModels = {
   ],
   google: [
     {
-      id: "gemini-4-argon",
-      name: "Gemini 4 Argon",
-      description: "Flagowy model do zlozonego rozumowania.",
+      id: "gemini-4-carbon",
+      name: "Gemini 4 Carbon",
+      description: "Flagowy model do zlozonego rozumowania; wymaga platnego planu.",
+    },
+    {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      description: "Szybki model do zlozonych analiz; wymaga platnego planu.",
+    },
+    {
+      id: "gemini-4-hydrogen",
+      name: "Gemini 4 Hydrogen",
+      description: "Szybki model do codziennych zadan.",
     },
     {
       id: "gemini-3.8-flash",
@@ -69,6 +79,15 @@ export const defaultChatModels = {
   anthropic: "claude-sonnet-5-5",
   google: "gemini-3.8-flash",
 } satisfies Record<AIProvider, string>;
+
+export const googleFallbackChain = {
+  "gemini-4-carbon": ["gemini-4-carbon", "gemini-4-neon", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+  "gemini-4-neon": ["gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+  "gemini-4-hydrogen": ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+  "gemini-3.8-flash": ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+  "gemini-3.6-flash": ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+  "gemini-3.5-flash-lite": ["gemini-3.5-flash-lite"],
+} satisfies Record<string, string[]>;
 
 export const googleFallbackModel = "gemini-3.5-flash-lite";
 

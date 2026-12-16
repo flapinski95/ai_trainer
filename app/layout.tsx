@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { AppShell } from "./app-shell";
 import { PWARegistration } from "./pwa-registration";
 import "./globals.css";
@@ -10,6 +10,8 @@ export const metadata: Metadata = {
   appleWebApp: { capable: true, title: "AI Trainer", statusBarStyle: "default" },
   icons: { apple: "/api/pwa-icon?size=180" },
 };
+
+export const viewport: Viewport = { viewportFit: "cover" };
 
 export default function RootLayout({
   children,

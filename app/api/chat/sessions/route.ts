@@ -2,8 +2,9 @@ import { z } from "zod";
 import { TransactionCanceledException } from "@aws-sdk/client-dynamodb";
 import { auth } from "@/auth";
 import { chatStore } from "@/lib/chat-store";
+import { chatContextSchema } from "@/backend/chat/context";
 
-const requestSchema = z.object({ title: z.string().trim().min(1).max(120) });
+const requestSchema = z.object({ title: z.string().trim().min(1).max(120), context: chatContextSchema.optional() });
 const archiveSchema = z.object({ sessionId: z.string().uuid(), archived: z.boolean() });
 const privateHeaders = { "cache-control": "private, no-store", vary: "Cookie" };
 
@@ -49,6 +50,7 @@ export async function POST(request: Request) {
     const created = await chatStore().createSession(
       session.user.id,
       parsed.data.title,
+      parsed.data.context,
     );
     return Response.json(created, { headers: privateHeaders });
   } catch (error) {
